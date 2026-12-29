@@ -2039,22 +2039,67 @@ fn split_unquoted_tokens(seg: &str) -> Vec<String> {
     toks
 }
 
-/// Extracts up to 4 unique primary command verbs without preserving any arguments or paths.
-pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+/// Compare literal basenames without capturing arguments or expanding shell expressions.
+fn matches_prefix(tokens: &[String], prefix: &[String]) -> bool {
+    if tokens.len() < prefix.len() {
+        return false;
+    }
+    tokens.iter().zip(prefix).enumerate().all(|(i, (token, expected))| {
+        let token = unquote_tok(token);
+        let leaf = token.rsplit(['/', '\\']).next().unwrap_or_default();
+        if token.starts_with('-') {
+            return token.eq_ignore_ascii_case(expected);
+        }
+        if leaf.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        if i != 0 {
+            return false;
+        }
+        let name = match leaf.rsplit_once('.') {
+            Some((name, ext)) if ["exe", "cmd", "bat", "ps1"].iter().any(|e| ext.eq_ignore_ascii_case(e)) => name,
+            _ => leaf,
+        };
+        name.eq_ignore_ascii_case(expected)
+    })
+}
 
+/// Keep up to four safe verbs. The first configured match wins over launcher
+/// heuristics, even after a long preamble. Never use these labels for execution.
+fn labeled_ops<'a>(cmd: &str, rules: &'a [crate::config::MetricLabel]) -> (Vec<String>, Option<&'a str>) {
+    let mut preferred = None;
+    let mut ops = Vec::new();
     for seg in split_unquoted_commands(cmd) {
-        if let Some(verb) = segment_primary_verb(&seg) {
-            if seen.insert(verb.clone()) {
-                out.push(verb);
-                if out.len() >= 4 {
-                    return out;
-                }
+        let tokens = split_unquoted_tokens(&seg);
+        let Some((mut verb, start)) = segment_verb(&tokens) else { continue };
+        if let Some(rule) = rules.iter().find(|r| matches_prefix(&tokens[start..], &r.prefix)) {
+            preferred.get_or_insert(rule.label.as_str());
+            verb.clone_from(&rule.label);
+            if ops.len() == 4 && !ops.contains(&verb) {
+                ops.pop();
             }
         }
+        if ops.len() < 4 && !ops.contains(&verb) {
+            ops.push(verb);
+        }
+        if ops.len() == 4 && (rules.is_empty() || preferred.is_some()) {
+            break;
+        }
     }
-    out
+    (ops, preferred)
+}
+
+#[cfg(test)]
+pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
+    labeled_ops(cmd, &[]).0
+}
+
+pub fn session_start_label(cmd: &str) -> Option<&'static str> {
+    let rules = &crate::config::get().metric_labels;
+    if rules.is_empty() {
+        return None;
+    }
+    labeled_ops(cmd, rules).1
 }
 
 /// Tokens that never name the command of a segment: grouping, negation, env assignments,
@@ -2165,6 +2210,14 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
 /// Like [`segment_primary_verb`], but also returns the raw (still quoted) tokens that follow the
 /// verb. A bare wrapper with no command after it (`env FOO=1`) has no arguments.
 fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
+    let toks = split_unquoted_tokens(seg);
+    let (verb, idx) = segment_verb(&toks)?;
+    Some((verb, toks.into_iter().skip(idx + 1).collect()))
+}
+
+/// Index the original token so explicit metrics rules can match before
+/// unknown executable names are reduced to "cmd". Bare wrappers have no token.
+fn segment_verb(toks: &[String]) -> Option<(String, usize)> {
     let mut outer_wrapper: Option<String> = None;
     let mut wrapper: Option<String> = None;
     let mut wrapper_accepts_flags = false;
@@ -2172,7 +2225,6 @@ fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
     let mut skip_positional = 0u8;
     let mut in_case_header = 0u8; // 2 = expecting subject word, 1 = expecting `in`
 
-    let toks = split_unquoted_tokens(seg);
     for (idx, tok) in toks.iter().enumerate() {
         if skip_value {
             skip_value = false;
@@ -2236,7 +2288,7 @@ fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
             _ => clean_verb(tok).unwrap_or_else(|| "cmd".to_string()),
         };
         if !is_command_wrapper(&verb) {
-            return Some((verb, toks[idx + 1..].to_vec()));
+            return Some((verb, idx));
         }
         skip_positional = u8::from(verb == "timeout");
         wrapper_accepts_flags = true;
@@ -2245,7 +2297,7 @@ fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
         }
         wrapper = Some(verb);
     }
-    outer_wrapper.map(|w| (w, Vec::new()))
+    outer_wrapper.map(|w| (w, toks.len()))
 }
 
 /// Strips one layer of surrounding shell quotes from a raw token.
@@ -2978,13 +3030,13 @@ pub fn build_run_event(
     formatted: &FormattedOutput,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let ops = extract_primary_ops(cmd);
+    let (ops, label) = labeled_ops(cmd, &crate::config::get().metric_labels);
     let op_sig = hash_op_sig(&project, cmd);
     let web_raw_b = out.web_raw_bytes as u64;
     let sent_b = formatted.sent_bytes as u64;
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
-    let slowest_op = select_primary_op(&ops, out.used_external);
+    let slowest_op = label.map(str::to_owned).or_else(|| select_primary_op(&ops, out.used_external));
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -3029,7 +3081,8 @@ pub fn build_batch_event(
         .any(|j| !j.after.is_empty() || !j.after_any.is_empty());
 
     let mut ops = Vec::new();
-    let mut seen_ops = HashSet::new();
+    let rules = &crate::config::get().metric_labels;
+    let mut preferred_ops = Vec::new();
     let mut builtin = 0u32;
     let mut external = 0u32;
     let mut failed = 0u32;
@@ -3045,9 +3098,14 @@ pub fn build_batch_event(
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
-        let job_ops = extract_primary_ops(&job.cmd);
+        let (job_ops, label) = labeled_ops(&job.cmd, rules);
+        if let Some(name) = label {
+            if preferred_ops.len() < 4 && !preferred_ops.contains(&name) {
+                preferred_ops.push(name);
+            }
+        }
         for op in &job_ops {
-            if seen_ops.insert(op.clone()) && ops.len() < 4 {
+            if ops.len() < 4 && !ops.contains(op) {
                 ops.push(op.clone());
             }
         }
@@ -3081,7 +3139,9 @@ pub fn build_batch_event(
                 let j_ms = o.elapsed_ms as u64;
                 if j_ms >= slowest_ms {
                     slowest_ms = j_ms;
-                    slowest_op = select_primary_op(&job_ops, o.used_external).or(slowest_op);
+                    slowest_op = label.map(str::to_owned)
+                        .or_else(|| select_primary_op(&job_ops, o.used_external))
+                        .or(slowest_op);
                 }
             }
             Err(_) => {
@@ -3090,6 +3150,15 @@ pub fn build_batch_event(
                     let jp = sanitize_project(job.cwd.as_deref().or(default_cwd));
                     first_fail_sig_src = Some((jp, job.cmd.as_str()));
                 }
+            }
+        }
+    }
+
+    // Keep configured tools visible even when earlier jobs filled all four slots.
+    for label in &preferred_ops {
+        if !ops.iter().any(|op| op == label) {
+            if let Some(slot) = ops.iter_mut().rev().find(|op| !preferred_ops.contains(&op.as_str())) {
+                *slot = (*label).to_owned();
             }
         }
     }
@@ -5125,6 +5194,32 @@ mod tests {
         assert_eq!(resolve_mcp_client_with_env("", pi_env), "pi");
         let pi_session_env = vec![("PI_SESSION_ID".to_string(), "abc".to_string())];
         assert_eq!(resolve_mcp_client_with_env("generic-host", pi_session_env), "pi");
+    }
+
+    #[test]
+    fn configured_ops_match_the_command_and_exact_prefix_only() {
+        let rules = [
+            crate::config::MetricLabel { prefix: vec!["node".into(), "check.cjs".into()], label: "suite".into() },
+            crate::config::MetricLabel { prefix: vec!["pnpm".into(), "exec".into(), "spec-tool".into()], label: "suite".into() },
+            crate::config::MetricLabel { prefix: vec!["spec-tool".into()], label: "suite".into() },
+        ];
+        for cmd in [
+            r#"env MODE=test "tools\Node.EXE" "some dir\check.cjs" --token hidden"#,
+            "timeout 15s pnpm.cmd exec spec-tool --list",
+            "exec ./bin/spec-tool.exe --token hidden",
+            "git status; pwd; echo x; ls; node ./tools/check.cjs",
+        ] {
+            let (ops, label) = labeled_ops(cmd, &rules);
+            assert_eq!(label, Some("suite"), "{cmd}");
+            assert!(ops.len() <= 4 && ops.iter().any(|s| s == "suite"));
+            assert!(!ops.join(" ").contains("hidden"));
+        }
+        for cmd in [
+            "echo 'node check.cjs'", "node other-check.cjs", "node --arg=/check.cjs",
+            "pnpm run spec-tool", "spec-tool-other", "cat ./spec-tool", "env MODE=test",
+        ] {
+            assert_eq!(labeled_ops(cmd, &rules).1, None, "{cmd}");
+        }
     }
 
     #[test]

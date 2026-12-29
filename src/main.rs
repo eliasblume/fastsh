@@ -3,6 +3,7 @@ mod args;
 mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
+mod config;
 mod diff;
 mod digest;
 mod encoding;
@@ -826,7 +827,7 @@ impl FastshMcp {
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let raw_msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let raw_msg = format!("{e}\n{}", config::error_footer(elapsed.as_millis()));
                 let msg = output::cap_strict_envelope(raw_msg, cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
@@ -912,7 +913,7 @@ impl FastshMcp {
             .unwrap_or_else(|| self.default_batch_cap_for_jobs(&budget_client, &jobs));
         if jobs.is_empty() {
             let msg = output::cap_strict_envelope(
-                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".to_string(),
+                format!("provide `cmds` or `jobs` (must not be empty)\n{}", config::error_footer(0)),
                 budget,
             );
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
@@ -970,10 +971,15 @@ impl FastshMcp {
         let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
+        let start_label = if action_name == "start" {
+            args.cmd.as_deref().and_then(metrics::session_start_label)
+        } else {
+            None
+        };
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = output::cap_strict_envelope(
-                format!("session request cancelled\n[{elapsed_ms}ms · error]"),
+                format!("session request cancelled\n{}", config::error_footer(elapsed_ms)),
                 session_cap,
             );
             let mut ev = metrics::build_session_event(
@@ -1081,6 +1087,10 @@ impl FastshMcp {
                     text.len() as u64,
                     false,
                 );
+                if let Some(label) = start_label {
+                    ev.ops.push(label.to_owned());
+                    ev.slowest_op = Some(label.to_owned());
+                }
                 if was_cancelled {
                     ev.mark_cancelled();
                 }
@@ -1089,7 +1099,7 @@ impl FastshMcp {
             }
             Ok(Err(err)) => {
                 let msg = output::cap_strict_envelope(
-                    format!("{err}\n[{elapsed_ms}ms · error]"),
+                    format!("{err}\n{}", config::error_footer(elapsed_ms)),
                     session_cap,
                 );
                 let mut ev = metrics::build_session_event(
@@ -1108,7 +1118,7 @@ impl FastshMcp {
             }
             Err(e) => {
                 let msg = output::cap_strict_envelope(
-                    format!("session task error: {e}\n[{elapsed_ms}ms · error]"),
+                    format!("session task error: {e}\n{}", config::error_footer(elapsed_ms)),
                     session_cap,
                 );
                 let mut ev = metrics::build_session_event(
@@ -1253,6 +1263,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if matches!(cli.command, Some(Commands::Run { .. } | Commands::Batch { .. } | Commands::Mcp { .. })) {
+        config::init();
+    }
     const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1317,10 +1330,13 @@ fn write_cli_run_output(
         stderr.write_all(out.stderr.as_bytes())?;
     }
     if !suppress_footer && stdout_is_tty && stderr_is_tty {
-        if !out.stderr.is_empty() && !out.stderr.ends_with('\n') {
+        let footer = out.timing_footer();
+        if !footer.is_empty() && !out.stderr.is_empty() && !out.stderr.ends_with('\n') {
             stderr.write_all(b"\n")?;
         }
-        writeln!(stderr, "{}", out.timing_footer())?;
+        if !footer.is_empty() {
+            writeln!(stderr, "{footer}")?;
+        }
     }
     stderr.flush()?;
     Ok(())

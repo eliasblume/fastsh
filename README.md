@@ -109,6 +109,10 @@ cargo build --release --locked
 
 ---
 
+## Optional command preferences
+
+Set `"show_timings": false` in `%LOCALAPPDATA%\fastsh\config.json` to hide routine timing footers while keeping failures, hints, session status and local metrics. Use [metric labels](docs/AGENT_SETUP.md#command-preferences) to distinguish tools launched through the same executable. Restart the MCP server to load changes.
+
 ## Security Boundaries & Opt-Outs
 
 - **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.

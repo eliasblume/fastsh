@@ -220,8 +220,31 @@ mcp add fastsh --command '<FASTSH_EXE>' --args 'mcp'
 
 ## 4. Environment Overrides
 
+### Command preferences
+
+The CLI and MCP server read `%LOCALAPPDATA%\fastsh\config.json` once at startup. Both settings are optional. Without a file, timings stay visible and the built-in operation names stay unchanged. Set `FASTSH_CONFIG` to an absolute path for another profile. An invalid file, unknown key or file over 64 KiB produces a warning on stderr and defaults apply. Restart the MCP server after editing.
+
+```json
+{
+  "show_timings": false,
+  "metric_labels": [
+    { "prefix": ["spec-tool"], "label": "suite" },
+    { "prefix": ["node", "check.cjs"], "label": "suite" },
+    { "prefix": ["pnpm", "exec", "spec-tool"], "label": "suite" }
+  ]
+}
+```
+
+- `show_timings` controls human-readable run, batch and session timings. Exit codes, timeouts, hints, session status and truncation notices remain visible. JSON output, diagnostics and metrics keep their durations.
+- A prefix matches consecutive tokens from the command name after recognized shell wrappers and assignments. Use basenames, with no directory separators. Matching ignores ASCII case, surrounding quotes and common Windows launcher extensions on the executable. The longest prefix wins, then file order. A rule for `node check.cjs` also matches `node ./tools/check.cjs --fast`. Commands inside package scripts are invisible to the shell.
+- Use a non-sensitive label of 1–20 characters matching `[a-z][a-z0-9._-]*`. Rules add only fixed names to the existing local metrics. They never copy command arguments into labels. Use `FASTSH_NO_METRICS=1` to turn recording off.
+- Metrics describe each call. The first matching command in a chain supplies its label. Batches retain up to four operations and attribute the slowest job separately. A session start records the launch, including any initial wait. Later reads keep their own operation name.
+
+### Environment variables
+
 | Env Var | Purpose | Example |
 | --- | --- | --- |
+| `FASTSH_CONFIG` | Absolute path to user preferences | `C:\config\fastsh.json` |
 | `FASTSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; not an OS sandbox) | `C:\my\repo` |
 | `FASTSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
 | `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |

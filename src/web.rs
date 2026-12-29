@@ -4260,7 +4260,7 @@ fn assemble_websearch_outcome(
         let title = collapse_whitespace_single_line(&hit.title);
         out.push_str(&format!("## [{}] {}\n", idx + 1, title));
         out.push_str(&format!("URL: {}\n", hit.url));
-        out.push_str(&format!("Source: [{}ms · {}]\n\n", res.elapsed_ms, res.web_tag));
+        out.push_str(&format!("Source: [{}{}]\n\n", crate::config::timing_prefix(res.elapsed_ms), res.web_tag));
         total_original_bytes += res.original_bytes;
         if res.from_cache {
             cached_hits += 1;

@@ -43,6 +43,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ---
 
+Command preferences live in `src/config.rs`. Read them once before async startup. Keep metric labels static and preserve errors, hints, byte budgets and session IDs when timings are hidden.
+
 ## 3. Checks & Engineering Invariants
 
 ```powershell

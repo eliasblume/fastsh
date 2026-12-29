@@ -2256,13 +2256,13 @@ pub fn format_capped_run_measured_for_cmd(
     let streams = StreamBody::from_run_for_codec(out, compact, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
-    let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
+    let sep_len = usize::from(!timing_footer.is_empty() && body_len > 0 && !streams.ends_with_newline());
     let raw_bytes = body_len + sep_len + timing_footer.len();
 
     if max_bytes == 0 || raw_bytes <= max_bytes {
         let body_raw = streams.render_combined();
         let body_closed = close_unclosed_fence_str(&body_raw);
-        let need_sep = !body_closed.is_empty() && !body_closed.ends_with('\n');
+        let need_sep = !timing_footer.is_empty() && !body_closed.is_empty() && !body_closed.ends_with('\n');
         let total_len = body_closed.len() + usize::from(need_sep) + timing_footer.len();
         if max_bytes == 0 || total_len <= max_bytes {
             let mut text = String::with_capacity(total_len);
@@ -2282,7 +2282,7 @@ pub fn format_capped_run_measured_for_cmd(
     }
 
     let is_web_source = out.source_ref.is_some();
-    let reserved_footer = if streams.is_empty() {
+    let reserved_footer = if streams.is_empty() || timing_footer.is_empty() {
         timing_footer.clone()
     } else {
         format!("\n{timing_footer}")
@@ -4072,31 +4072,13 @@ pub fn format_budgeted_batch_measured(
                 }
                 exit_failed_flags.push(true);
                 streams_list.push(StreamBody::from_error(err));
-                footers.push("[0ms · error]".to_string());
+                footers.push(crate::config::error_footer(0));
                 src_refs.push(None);
             }
         }
     }
 
-    let total = batch.results.len();
-    let mut footer_parts = vec![
-        format!("{}ms", batch.total_elapsed_ms),
-        format!("{total} jobs"),
-    ];
-    if external_count == 0 {
-        footer_parts.push(format!("{builtin_count} built-in"));
-    } else if builtin_count == 0 {
-        footer_parts.push(format!("{external_count} external"));
-    } else {
-        footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
-    }
-    if error_count > 0 {
-        footer_parts.push(format!("{error_count} failed"));
-    }
-    if skipped_count > 0 {
-        footer_parts.push(format!("{skipped_count} skipped"));
-    }
-    let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
+    let batch_footer = batch.summary_footer(builtin_count, external_count, error_count, skipped_count);
 
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()

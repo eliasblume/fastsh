@@ -213,18 +213,20 @@ impl RunOutput {
     }
 
     pub fn timing_footer(&self) -> String {
-        let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
-            format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
-        } else {
-            format!("{}ms", self.elapsed_ms)
-        };
-        let label = match (&self.web_tag, self.used_builtin, self.used_external) {
-            (Some(tag), _, false) => tag.clone(),
-            (_, _, false) => "built-in".to_string(),
-            (_, false, true) => "external".to_string(),
-            (_, true, true) => "mixed".to_string(),
-        };
-        let mut parts = vec![time_str, label];
+        let mut parts = Vec::new();
+        if crate::config::get().show_timings {
+            parts.push(if self.web_tag.is_some() && self.elapsed_us < 1000 {
+                format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
+            } else {
+                format!("{}ms", self.elapsed_ms)
+            });
+            parts.push(match (&self.web_tag, self.used_builtin, self.used_external) {
+                (Some(tag), _, false) => tag.clone(),
+                (_, _, false) => "built-in".to_string(),
+                (_, false, true) => "external".to_string(),
+                (_, true, true) => "mixed".to_string(),
+            });
+        }
         if self.reaped_helpers == 1 {
             parts.push("closed 1 background helper".to_string());
         } else if self.reaped_helpers > 1 {
@@ -239,6 +241,9 @@ impl RunOutput {
             parts.push("timed out".to_string());
         } else if self.exit_code != 0 {
             parts.push(format!("exit {}", self.exit_code));
+        }
+        if parts.is_empty() {
+            return String::new();
         }
         format!("[{}]", parts.join(" · "))
     }
@@ -326,28 +331,44 @@ impl BatchOutput {
                 }
                 Err(err) => {
                     error_count += 1;
-                    out.push_str(&format!("error: {err}\n[0ms · error]"));
+                    out.push_str(&format!("error: {err}\n{}", crate::config::error_footer(0)));
                 }
             }
         }
 
-        let total = self.results.len();
-        let mut footer_parts = vec![
-            format!("{}ms", self.total_elapsed_ms),
-            format!("{total} jobs"),
-        ];
-        if external_count == 0 {
-            footer_parts.push(format!("{builtin_count} built-in"));
-        } else if builtin_count == 0 {
-            footer_parts.push(format!("{external_count} external"));
-        } else {
-            footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
+        out.push_str(&self.summary_footer(builtin_count, external_count, error_count, 0));
+        out
+    }
+
+    pub(crate) fn summary_footer(
+        &self,
+        builtin_count: usize,
+        external_count: usize,
+        error_count: usize,
+        skipped_count: usize,
+    ) -> String {
+        let mut footer_parts = Vec::new();
+        if crate::config::get().show_timings {
+            footer_parts.push(format!("{}ms", self.total_elapsed_ms));
+            footer_parts.push(format!("{} jobs", self.results.len()));
+            if external_count == 0 {
+                footer_parts.push(format!("{builtin_count} built-in"));
+            } else if builtin_count == 0 {
+                footer_parts.push(format!("{external_count} external"));
+            } else {
+                footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
+            }
         }
         if error_count > 0 {
             footer_parts.push(format!("{error_count} failed"));
         }
-        out.push_str(&format!("\n\n[{}]", footer_parts.join(" · ")));
-        out
+        if skipped_count > 0 {
+            footer_parts.push(format!("{skipped_count} skipped"));
+        }
+        if footer_parts.is_empty() {
+            return String::new();
+        }
+        format!("\n\n[{}]", footer_parts.join(" · "))
     }
 }
 

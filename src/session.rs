@@ -1078,11 +1078,11 @@ impl SessionManager {
             rows.push((num, id, pid, status, st.buf.len()));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let ms = t0.elapsed().as_millis();
+        let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
         let cap = resolve_session_cap(max_output_bytes);
         if rows.is_empty() {
             return Ok(output::cap_strict_envelope(
-                format!("no active sessions\n[{ms}ms · 0 sessions]"),
+                format!("no active sessions\n[{timing}0 sessions]"),
                 cap,
             ));
         }
@@ -1091,7 +1091,7 @@ impl SessionManager {
             out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
         }
         let plural = if rows.len() == 1 { "" } else { "s" };
-        out.push_str(&format!("[{ms}ms · {} session{plural}]", rows.len()));
+        out.push_str(&format!("[{timing}{} session{plural}]", rows.len()));
         Ok(output::cap_strict_envelope(out, cap))
     }
 
@@ -1398,7 +1398,7 @@ impl SessionManager {
             }
         };
 
-        let ms = t0.elapsed().as_millis();
+        let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
         let status = format_session_status(
             &id,
             Some(pid),
@@ -1408,7 +1408,7 @@ impl SessionManager {
             &shared,
         );
         let header = format!("session {id} started (pid {pid})\n");
-        let footer = format!("[{ms}ms · session {id} · {status}]");
+        let footer = format!("[{timing}session {id} · {status}]");
         Ok(assemble_capped_session_output(
             &header,
             initial_output,
@@ -1483,10 +1483,10 @@ impl SessionManager {
             }
             ConsumerAcquire::TimedOut { exited, exit_code } => {
                 // Plain poll while another consumer owns the output: consume nothing, say why.
-                let ms = t0.elapsed().as_millis();
+                let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
                 let status = format_session_status(id, None, exited, exit_code, false, &shared);
                 return Ok(format!(
-                    "[{ms}ms · session {id} · {status} · busy — another read/write is consuming output; retry]"
+                    "[{timing}session {id} · {status} · busy — another read/write is consuming output; retry]"
                 ));
             }
         };
@@ -1518,7 +1518,7 @@ impl SessionManager {
             }
         };
 
-        let ms = t0.elapsed().as_millis();
+        let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
         let mut status = format_session_status(
             id,
             None,
@@ -1533,7 +1533,7 @@ impl SessionManager {
                 status.push_str(note);
             }
         }
-        let footer = format!("[{ms}ms · session {id} · {status}]");
+        let footer = format!("[{timing}session {id} · {status}]");
         Ok(assemble_capped_session_output(
             "",
             text,
@@ -1615,10 +1615,10 @@ impl SessionManager {
                 stall_timeout,
                 cancel,
             )?;
-            let ms = t0.elapsed().as_millis();
+            let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
             return Ok(output::cap_strict_envelope(
                 format!(
-                    "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
+                    "wrote {} bytes to session {id}\n[{timing}session {id} · wrote {} bytes]",
                     input.len(),
                     input.len()
                 ),
@@ -1683,7 +1683,7 @@ impl SessionManager {
             }
         };
 
-        let ms = t0.elapsed().as_millis();
+        let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
         let status = format_session_status(
             id,
             None,
@@ -1692,7 +1692,7 @@ impl SessionManager {
             wait_for.is_some() && !matched,
             &shared,
         );
-        let footer = format!("[{ms}ms · session {id} · {status}]");
+        let footer = format!("[{timing}session {id} · {status}]");
         Ok(assemble_capped_session_output(
             "",
             text,
@@ -1730,9 +1730,9 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(lock);
             guard.drain_string()
         };
-        let ms = t0.elapsed().as_millis();
+        let timing = crate::config::timing_prefix(t0.elapsed().as_millis());
         let footer =
-            format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed{left_note}]");
+            format!("session {id} (pid {pid}) killed\n[{timing}session {id} killed{left_note}]");
         Ok(assemble_capped_session_output(
             "",
             tail,
