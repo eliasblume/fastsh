@@ -43,7 +43,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ---
 
-Command preferences live in `src/config.rs`. Read them once before async startup. Keep metric labels static and preserve errors, hints, byte budgets and session IDs when timings are hidden.
+Command preferences live in `src/config.rs`. Read them once before async startup. Keep metric labels static and preserve errors, hints, byte budgets and session IDs when timings are hidden. Managed daemons require an explicit executable rule and stay in kill-on-close jobs. Preserve default cleanup for other helpers.
 
 ## 3. Checks & Engineering Invariants
 

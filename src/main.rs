@@ -1241,7 +1241,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     if matches!(cli.command, Some(Commands::Run { .. } | Commands::Batch { .. } | Commands::Mcp { .. })) {
-        config::init();
+        config::init(
+            matches!(cli.command, Some(Commands::Mcp { root: None }))
+                && std::env::var_os("FASTSH_ROOT").is_none(),
+        );
     }
     const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
