@@ -949,11 +949,7 @@ impl FastshMcp {
         let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
-        let start_label = if action_name == "start" {
-            args.cmd.as_deref().and_then(metrics::session_start_label)
-        } else {
-            None
-        };
+        let start_cmd = (action_name == "start").then(|| args.cmd.clone()).flatten();
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = output::cap_strict_envelope(
@@ -1056,6 +1052,7 @@ impl FastshMcp {
             || cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
         match res {
             Ok(Ok(text)) => {
+                let start_label = start_cmd.as_deref().and_then(|cmd| metrics::session_start_label(cmd, &text));
                 let text = output::cap_strict_envelope(text, session_cap);
                 let mut ev = metrics::build_session_event(
                     &client,
