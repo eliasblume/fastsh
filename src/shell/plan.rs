@@ -79,7 +79,8 @@ pub(crate) fn needs_compound_plan(cmd: &str) -> bool {
 
 /// Whether `cmd` starts a background job with a standalone `&`, which the evaluator refuses.
 pub(crate) fn has_background_job(cmd: &str) -> bool {
-    scan_plan_dispatch(&lower_dollar_quotes(cmd), 0).1
+    let lowered = lower_dollar_quotes(cmd);
+    lowered.contains('&') && scan_plan_dispatch(&lowered, 0).1
 }
 
 /// Whether a script with background jobs also uses syntax that only a full shell has.
@@ -101,8 +102,7 @@ pub(crate) fn background_script_is_compound(cmd: &str) -> bool {
         return true;
     }
     // In cmd.exe `&` only separates commands. `decide_route` gives such a script to cmd.
-    let env = runner_win::cached_process_env();
-    let mut check = Preflight::new(&env, Path::new("."));
+    let mut check = Preflight::new(runner_win::cached_process_env_ref(), Path::new("."));
     check.stmts(&stmts);
     (!check.missing.is_empty() || may_be_for_windows(&stmts)) && route_win::classify(cmd).is_some()
 }
@@ -1630,13 +1630,10 @@ impl Parser {
     }
 
     fn next(&mut self) -> Option<Token> {
-        if self.pos < self.tokens.len() {
-            let t = self.tokens[self.pos].clone();
-            self.pos += 1;
-            Some(t)
-        } else {
-            None
-        }
+        let token = self.tokens.get_mut(self.pos)?;
+        self.pos += 1;
+        // The parser never revisits consumed tokens. Move their payload into the AST.
+        Some(std::mem::replace(token, Token::Semi))
     }
 
     fn skip_newlines(&mut self) {
@@ -1751,6 +1748,9 @@ impl Parser {
             self.pos += 1;
         }
         let first = self.parse_command()?;
+        if !negated && !matches!(self.peek(), Some(Token::Pipe | Token::PipeBoth)) {
+            return Ok(first);
+        }
         let mut stages = vec![first];
         while matches!(self.peek(), Some(Token::Pipe | Token::PipeBoth)) {
             if matches!(self.peek(), Some(Token::PipeBoth)) {
@@ -1764,11 +1764,7 @@ impl Parser {
             self.skip_newlines();
             stages.push(self.parse_command()?);
         }
-        if stages.len() == 1 && !negated {
-            Ok(stages.pop().unwrap())
-        } else {
-            Ok(Stmt::Pipeline { negated, stages })
-        }
+        Ok(Stmt::Pipeline { negated, stages })
     }
 
     fn try_parse_one_redir(&mut self) -> Result<Option<PlanRedir>, String> {
@@ -2203,7 +2199,7 @@ impl Parser {
                 redirects.push(redir);
                 continue;
             }
-            match self.peek().cloned() {
+            match self.tokens.get_mut(self.pos) {
                 Some(Token::Word(w)) => {
                     // Stop if reserved closing token appears at start (handled by caller)
                     if items.is_empty()
@@ -2212,6 +2208,7 @@ impl Parser {
                     {
                         break;
                     }
+                    let w = std::mem::take(w);
                     self.pos += 1;
                     // `declare -A m=(...)`: declare the name, then assign the elements.
                     if matches!(self.peek(), Some(Token::LParen)) {
@@ -2234,6 +2231,7 @@ impl Parser {
                     items.push(SimpleItem::Word(w));
                 }
                 Some(Token::ProcSub(inner_src)) => {
+                    let inner_src = std::mem::take(inner_src);
                     let sub_stmts = self.parse_nested(&inner_src)?;
                     items.push(SimpleItem::ProcSub(sub_stmts));
                     self.pos += 1;
@@ -2435,7 +2433,7 @@ fn decode_ansi_c(body: &str) -> String {
 /// to `"..."`, so every later scanner sees only plain quotes. Ordinary quotes, comments and
 /// heredoc bodies stay as they are.
 pub(crate) fn lower_dollar_quotes(src: &str) -> std::borrow::Cow<'_, str> {
-    if !src.contains("$'") && !src.contains("$\"") {
+    if !src.contains('$') || (!src.contains("$'") && !src.contains("$\"")) {
         return src.into();
     }
     let mut out = String::with_capacity(src.len() + 16);
@@ -2623,7 +2621,7 @@ fn parse_script(src: &str) -> Result<Vec<Stmt>, String> {
 /// `run_plan_in_session` makes the final decision, which also depends on `--root`.
 pub(crate) fn validate_script(src: &str) -> Result<(), String> {
     match parse_script(src) {
-        Err(e) if git_bash(&runner_win::cached_process_env()).is_none() => Err(e),
+        Err(e) if git_bash(runner_win::cached_process_env_ref()).is_none() => Err(e),
         _ => Ok(()),
     }
 }
@@ -2666,11 +2664,10 @@ fn decide_route(
         Err(e) => check.issue = Some(e.clone()),
     }
     let runs_here = check.issue.is_none() && check.missing.is_empty() && check.gaps.is_empty();
-    if let (Ok(stmts), true) = (&parsed, runs_here) {
-        if !may_be_for_windows(stmts) {
-            return Route::Native(stmts.clone());
-        }
-    }
+    let parsed = match parsed {
+        Ok(stmts) if runs_here && !may_be_for_windows(&stmts) => return Route::Native(stmts),
+        other => other,
+    };
 
     // Only scripts that cannot run natively get here, and those with a command in cmd's form.
     if let Some(dialect) = route_win::classify(script) {
@@ -2688,7 +2685,7 @@ fn decide_route(
 
     // Git Bash has these tools only when PATH has them. Searching PATH takes about 5 ms, so it
     // happens here and not for every script that runs natively.
-    if check.only_here.is_none() {
+    if !has_root && check.only_here.is_none() {
         check.only_here = check
             .not_in_bash
             .iter()
@@ -2709,7 +2706,7 @@ fn decide_route(
     };
     match (parsed, reason, bash) {
         (_, Some(_), Some(bash)) => {
-            if git_bash_tools(&bash).is_dir() {
+            if !check.proc_sub_consumers.is_empty() && git_bash_tools(&bash).is_dir() {
                 if let Some(name) = check.proc_sub_consumers.iter().find(|name| {
                     !is_shell_builtin(name)
                         && !ships_with_git_bash(&bash, name)
@@ -3692,7 +3689,7 @@ impl<'a> Preflight<'a> {
 
     fn simple(&mut self, cmd: &SimpleCmd) {
         self.redirects(&cmd.redirects);
-        let mut words: Vec<&str> = Vec::new();
+        let mut words: Vec<&str> = Vec::with_capacity(cmd.items.len());
         let mut has_proc_sub = false;
         for item in &cmd.items {
             match item {
@@ -3725,13 +3722,9 @@ impl<'a> Preflight<'a> {
         if words.is_empty() {
             self.assigned.extend(names);
         }
-        // An argument that is only known at run time stays as written, and is marked.
-        let args: Vec<String> = words
-            .iter()
-            .map(|w| unquote_static_literal(w).unwrap_or_else(|| format!("{w}{RUN_TIME_ARG}")))
-            .collect();
-        if has_proc_sub && args.first().is_none_or(|name| name != "diff") {
-            if let Some(name) = args.first() {
+        let name = words.first().and_then(|w| unquote_static_literal(w));
+        if has_proc_sub && name.as_deref() != Some("diff") {
+            if let Some(name) = &name {
                 if !name.contains(RUN_TIME_ARG) && !self.functions.contains(name.as_str()) {
                     self.proc_sub_consumers.insert(name.clone());
                 }
@@ -3740,8 +3733,14 @@ impl<'a> Preflight<'a> {
                 "`<(...)` with a command other than `diff`; use a pipe or a temporary file",
             );
         }
-        if let Some(name) = words.first().and_then(|w| unquote_static_literal(w)) {
-            self.command(&name, words, &args);
+        if let Some(name) = name {
+            let mut args = Vec::with_capacity(words.len());
+            args.push(name);
+            // An argument that is only known at run time stays as written, and is marked.
+            args.extend(words[1..].iter().map(|w| {
+                unquote_static_literal(w).unwrap_or_else(|| format!("{w}{RUN_TIME_ARG}"))
+            }));
+            self.command(&args[0], words, &args);
         }
     }
 
@@ -3938,13 +3937,14 @@ impl<'a> Preflight<'a> {
             }
             "source" | "." => self.sourced_file(words.get(1).copied()),
             _ => {
-                let is_known = is_builtin_name(name)
+                let builtin = is_builtin_name(name);
+                let is_known = builtin
                     || SHELL_COMMANDS.contains(&name)
                     || name.is_empty()
                     || name.contains(['/', '\\', ':', '%']);
                 if !is_known && !self.on_path(name) {
                     self.missing.push(name.to_string());
-                } else if is_builtin_name(name) && has_builtin_gap(name, rest) {
+                } else if builtin && has_builtin_gap(name, rest) {
                     self.gaps.push(name.to_string());
                 }
             }
@@ -13615,6 +13615,47 @@ mod tests {
         // Git Bash has no `slice`.
         let mixed = route("slice a.txt:1-2; jobs", false, Some("C:/Git/bin/bash.exe"));
         assert!(matches!(mixed, super::Route::Refuse(why) if why.contains("slice")));
+    }
+
+    #[test]
+    fn background_dispatch_only_recognizes_standalone_operators() {
+        for script in [
+            "echo hello",
+            "echo 'a & b' && echo ok",
+            r"echo a\&b",
+            r"echo $'\x26'",
+            "echo ok 2>&1",
+            "cat <<EOF\n&\nEOF",
+        ] {
+            assert!(!super::has_background_job(script), "{script}");
+        }
+        for script in ["echo ok &", "echo 'a & b' & echo ok", "echo $(echo ok &)"] {
+            assert!(super::has_background_job(script), "{script}");
+        }
+    }
+
+    #[test]
+    fn native_route_preserves_words_redirects_and_negation() {
+        use super::{PlanRedir, Route, SimpleItem, Stmt};
+        let Route::Native(stmts) = route("echo 'a & b' > 'out file'; ! false", true, None) else {
+            panic!("expected native route");
+        };
+        let [Stmt::Simple(cmd), Stmt::Pipeline {
+            negated: true,
+            stages,
+        }] = stmts.as_slice()
+        else {
+            panic!("expected a simple command and a negated pipeline");
+        };
+        assert!(
+            matches!(cmd.items.as_slice(), [SimpleItem::Word(name), SimpleItem::Word(arg)]
+            if name == "echo" && arg == "'a & b'")
+        );
+        assert!(
+            matches!(cmd.redirects.as_slice(), [PlanRedir::OutFile { target, append: false }]
+            if target == "'out file'")
+        );
+        assert!(matches!(stages.as_slice(), [Stmt::Simple(_)]));
     }
 
     #[test]

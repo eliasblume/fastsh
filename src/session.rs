@@ -229,8 +229,9 @@ impl SessionOutputState {
             }
             return;
         }
-        let whole = memchr::memrchr(b'\n', data).map_or(0, |i| i + 1);
-        if whole > 0 && self.held_since.is_some() {
+        // Only a waiting stream needs a split point. Otherwise append checks the last byte.
+        if let Some(nl) = self.held_since.and_then(|_| memchr::memrchr(b'\n', data)) {
+            let whole = nl + 1;
             self.push_bytes_with_cap(&data[..whole], cap);
             self.open_line = None;
             let held = std::mem::take(&mut self.held);
@@ -482,11 +483,31 @@ impl SessionOutputState {
     }
 
     fn drain_string_with_pref(&mut self, pref: crate::encoding::FallbackPreference) -> String {
-        let drain_len = self.drainable_len(pref);
+        self.drain_prefix(self.drainable_len(pref), pref)
+    }
+
+    fn drain_prefix(
+        &mut self,
+        drain_len: usize,
+        pref: crate::encoding::FallbackPreference,
+    ) -> String {
         if drain_len == 0 {
             return String::new();
         }
-        let bytes: Vec<u8> = self.buf.drain(..drain_len).collect();
+        let bytes = if self.is_fully_finished() && drain_len == self.buf.len() {
+            // No more writes. Hand the ring's allocation to the decoder, even if it wrapped.
+            Vec::from(std::mem::take(&mut self.buf))
+        } else {
+            // Keep the live ring allocated. Copy at most two contiguous spans and leave
+            // any unfinished line or partial UTF-8 scalar in place for the next consumer.
+            let (front, back) = self.buf.as_slices();
+            let first = drain_len.min(front.len());
+            let mut bytes = Vec::with_capacity(drain_len);
+            bytes.extend_from_slice(&front[..first]);
+            bytes.extend_from_slice(&back[..drain_len - first]);
+            self.buf.drain(..drain_len);
+            bytes
+        };
         self.base_offset = self.base_offset.saturating_add(drain_len as u64);
         crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
@@ -596,17 +617,21 @@ impl RunningOutput {
 
     /// The output so far, and how many bytes before it were dropped.
     pub(crate) fn take_text(&self) -> (String, u64) {
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
         let mut state = lock_unpoisoned(&self.0 .0);
         let dropped = state.base_offset;
         // A line that is just being written belongs to the rest.
         let whole = match state.open_line {
-            Some((_, at)) if at.elapsed() < LINE_GRACE => state.buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1),
-            _ => state.buf.len(),
+            Some((_, at)) if at.elapsed() < LINE_GRACE => {
+                let (front, back) = state.buf.as_slices();
+                memchr::memrchr(b'\n', back)
+                    .map(|i| front.len() + i)
+                    .or_else(|| memchr::memrchr(b'\n', front))
+                    .map_or(0, |i| i + 1)
+            }
+            _ => state.drainable_len(pref),
         };
-        let rest = state.buf.split_off(whole);
-        let text = state.drain_string();
-        state.buf.extend(rest);
-        (text, dropped)
+        (state.drain_prefix(whole, pref), dropped)
     }
 
     fn finish(&self, res: anyhow::Result<RunOutput>, unread: bool, killed: bool) {
@@ -3673,6 +3698,45 @@ mod tests {
         st.push_bytes_with_cap(&han[..2], 64);
         st.push_bytes_with_cap(&han[2..], 64);
         assert_eq!(st.drain_string(), "漢");
+    }
+
+    #[test]
+    fn wrapped_live_drain_keeps_the_partial_utf8_tail_and_ring() {
+        let pref = crate::encoding::FallbackPreference::Unset;
+        let mut st = SessionOutputState {
+            buf: VecDeque::from(b"01234567".to_vec()),
+            ..Default::default()
+        };
+        let capacity = st.buf.capacity();
+        st.push_bytes_with_cap(b"89\xe4\xb8", 8);
+        assert!(!st.buf.as_slices().1.is_empty());
+        assert_eq!(st.drain_string_with_pref(pref), "456789");
+        assert_eq!(st.buf.capacity(), capacity);
+        assert_eq!(st.base_offset, 10);
+        st.push_bytes(b"\xad!");
+        assert_eq!(st.drain_string_with_pref(pref), "中!");
+        assert_eq!(st.base_offset, 14);
+        assert!(st.buf.is_empty());
+    }
+
+    #[test]
+    fn handover_keeps_the_open_line_across_either_half_of_a_wrapped_ring() {
+        for (chunk, whole, tail) in [(b"D\nxy", "A\nBCD\n", "xy"), (b"Dxyz", "A\n", "BCDxyz")] {
+            let output = RunningOutput::new();
+            {
+                let mut st = lock_unpoisoned(&output.0 .0);
+                st.buf = VecDeque::from(b"1234A\nBC".to_vec());
+                st.push_stream(Stream::Stdout, chunk, 8);
+                assert!(!st.buf.as_slices().1.is_empty());
+            }
+            assert_eq!(output.take_text(), (whole.to_owned(), 4));
+            let mut st = lock_unpoisoned(&output.0 .0);
+            st.end_both_streams();
+            st.exited = true;
+            assert_eq!(st.drain_string(), tail);
+            assert_eq!(st.base_offset, 12);
+            assert_eq!(st.buf.capacity(), 0, "finished session retained its ring");
+        }
     }
 
     #[test]

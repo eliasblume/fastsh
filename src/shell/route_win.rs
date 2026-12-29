@@ -7,6 +7,7 @@
 //! Bash wins every doubt: evidence counts only where a command name can stand, outside quotes,
 //! comments and heredocs, and any construct that the Windows shell could not run cancels it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write as _};
@@ -45,6 +46,14 @@ impl Dialect {
 enum Sep {
     Start,
     Pipe,
+}
+
+fn ascii_lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,7 +111,7 @@ impl<'a> Command<'a> {
         let Some(first) = self.word(0) else {
             return false;
         };
-        match first.to_ascii_lowercase().as_str() {
+        match ascii_lowercase(first).as_ref() {
             "if" | "elseif" | "while" | "for" | "foreach" | "switch" => {
                 self.toks.len() == 2 && self.group(1, b'(')
             }
@@ -450,7 +459,7 @@ pub(crate) fn classify(script: &str) -> Option<Dialect> {
         powershell = Some("<# #>");
     }
 
-    for c in commands.iter().filter(|c| !c.data) {
+    for mut c in commands.into_iter().filter(|c| !c.data) {
         let skip = usize::from(c.word(0) == Some("!"));
         let Some(name) = c.word(skip) else {
             // `{ ...; }` as a command of its own is Bash grouping.
@@ -460,13 +469,9 @@ pub(crate) fn classify(script: &str) -> Option<Dialect> {
         if functions.contains(&name) {
             continue;
         }
-        let c = Command {
-            before: c.before,
-            data: false,
-            touched: true,
-            redirect_target: false,
-            toks: c.toks[skip..].to_vec(),
-        };
+        if skip != 0 {
+            c.toks.remove(0);
+        }
         match role(name, &c) {
             Role::Bash => return None,
             Role::PowerShell => powershell = powershell.or(Some(name)),
@@ -516,13 +521,13 @@ enum Role {
 }
 
 fn role(name: &str, c: &Command<'_>) -> Role {
-    let lower = name.to_ascii_lowercase();
+    let lower = ascii_lowercase(name);
     let next = c.word(1).unwrap_or("");
     let has_args = c.toks.len() > 1;
     let paren = c.group(1, b'(');
     let block = c.group(1, b'{');
 
-    match lower.as_str() {
+    match lower.as_ref() {
         "&" => {
             return if has_args {
                 Role::PowerShell
@@ -587,7 +592,8 @@ fn role(name: &str, c: &Command<'_>) -> Role {
     {
         return Role::Bash; // name() { ...; }
     }
-    if is_powershell_expression(&lower, next) || is_cmdlet(name) || lower.ends_with(".ps1") {
+    if is_powershell_expression(&lower, next) || is_cmdlet(name, &lower) || lower.ends_with(".ps1")
+    {
         return Role::PowerShell;
     }
     cmd_role(&lower, next, c).unwrap_or_else(|| posix_role(&lower, next, c))
@@ -798,7 +804,7 @@ const VERBS: &[&str] = &[
     "Write",
 ];
 
-fn is_cmdlet(word: &str) -> bool {
+fn is_cmdlet(word: &str, lower: &str) -> bool {
     let Some((verb, noun)) = word.split_once('-') else {
         return false;
     };
@@ -806,8 +812,7 @@ fn is_cmdlet(word: &str) -> bool {
         && noun.starts_with(|c: char| c.is_ascii_uppercase())
         && noun.bytes().all(|b| b.is_ascii_alphanumeric())
         && noun.bytes().any(|b| b.is_ascii_lowercase());
-    (pascal_noun && VERBS.contains(&verb))
-        || COMMON_CMDLETS.contains(&word.to_ascii_lowercase().as_str())
+    (pascal_noun && VERBS.contains(&verb)) || COMMON_CMDLETS.contains(&lower)
 }
 
 /// `/x`, `/a-d`, `/s/b` made only of the given letters, optionally with `:` or `-` attributes.
@@ -816,7 +821,7 @@ fn has_switch(c: &Command<'_>, letters: &str) -> bool {
         a.starts_with('/')
             && a.len() > 1
             && a[1..].split('/').all(|s| {
-                let s = s.strip_prefix('-').unwrap_or(s).to_ascii_lowercase();
+                let s = ascii_lowercase(s.strip_prefix('-').unwrap_or(s));
                 let mut chars = s.chars();
                 chars.next().is_some_and(|f| letters.contains(f))
                     && match s.as_bytes().first() {
@@ -882,13 +887,15 @@ fn names_a_text_file(arg: &str) -> bool {
 }
 
 fn posix_role(lower: &str, next: &str, c: &Command<'_>) -> Role {
-    let short_option = c.args().any(|a| {
-        a.strip_prefix('-').is_some_and(|o| {
-            (1..=3).contains(&o.len())
-                && o.bytes().all(|b| b.is_ascii_alphanumeric())
-                && !matches!(o, "r" | "rec" | "fo" | "ea")
+    let short_option = || {
+        c.args().any(|a| {
+            a.strip_prefix('-').is_some_and(|o| {
+                (1..=3).contains(&o.len())
+                    && o.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !matches!(o, "r" | "rec" | "fo" | "ea")
+            })
         })
-    });
+    };
     match lower {
         "grep" | "egrep" | "fgrep" | "sed" | "awk" | "head" | "tail" | "wc" | "cut" | "tr"
         | "xargs" | "touch" | "uniq" | "basename" | "dirname" | "chmod" | "chown" | "ln"
@@ -898,14 +905,14 @@ fn posix_role(lower: &str, next: &str, c: &Command<'_>) -> Role {
             Role::PosixTool
         }
         "ls" | "cat" | "rm" | "cp" | "mv" | "ps" | "kill" | "sleep" | "tee" | "diff" => {
-            if short_option {
+            if short_option() {
                 Role::PosixTool
             } else {
                 Role::PowerShellAlias
             }
         }
         "pwd" | "clear" | "man" => Role::PowerShellAlias,
-        "mkdir" | "sort" | "echo" if short_option => Role::PosixTool,
+        "mkdir" | "sort" | "echo" if short_option() => Role::PosixTool,
         _ => Role::Neutral,
     }
 }
@@ -1135,6 +1142,9 @@ fn base64(bytes: &[u8]) -> String {
 
 /// cmd.exe has no `#` comments: it would take their words as arguments and run what follows an `&`.
 pub(crate) fn without_comments(script: &str) -> Result<String, String> {
+    if !script.contains('#') {
+        return Ok(script.to_string());
+    }
     // cmd.exe does not know `\"`, so its reading of the quotes comes first.
     let marks = [false, true].into_iter().find_map(|escapes| match scan(script, escapes) {
         Scan::Script(_, marks) => Some(marks),
@@ -1512,6 +1522,23 @@ mod tests {
             Some(Dialect::Cmd { .. }) => "cmd",
             None => "none",
         }
+    }
+
+    #[test]
+    fn classify_keeps_original_evidence_after_negation_and_case_folding() {
+        assert_eq!(
+            classify("! DIR /B"),
+            Some(Dialect::Cmd {
+                evidence: "DIR".into()
+            })
+        );
+        assert_eq!(
+            classify("! gEt-CoNtEnT file.txt"),
+            Some(Dialect::PowerShell {
+                evidence: "gEt-CoNtEnT".into()
+            })
+        );
+        assert_eq!(classify("! echo 'Get-Content file.txt'"), None);
     }
 
     #[test]
