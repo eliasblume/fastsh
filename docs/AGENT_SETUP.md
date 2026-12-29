@@ -222,7 +222,7 @@ mcp add fastsh --command '<FASTSH_EXE>' --args 'mcp'
 
 ### Command preferences
 
-The CLI and MCP server read `%LOCALAPPDATA%\fastsh\config.json` once at startup. Both settings are optional. Without a file, timings stay visible and the built-in operation names stay unchanged. Set `FASTSH_CONFIG` to an absolute path for another profile. An invalid file, unknown key or file over 64 KiB produces a warning on stderr and defaults apply. Restart the MCP server after editing.
+The CLI and MCP server read `%LOCALAPPDATA%\fastsh\config.json` once at startup. All settings are optional. Without a file, timings stay visible, operation names stay unchanged and fastsh closes background helpers after a command. Set `FASTSH_CONFIG` to an absolute path for another profile. An invalid file, unknown key or file over 64 KiB produces a warning on stderr and defaults apply. Restart the MCP server after editing.
 
 ```json
 {
@@ -239,6 +239,25 @@ The CLI and MCP server read `%LOCALAPPDATA%\fastsh\config.json` once at startup.
 - A prefix matches consecutive tokens from the command name after recognized shell wrappers and assignments. Use basenames, with no directory separators. Matching ignores ASCII case, surrounding quotes and common Windows launcher extensions on the executable. The longest prefix wins, then file order. A rule for `node check.cjs` also matches `node ./tools/check.cjs --fast`. Commands inside package scripts are invisible to the shell.
 - Use a non-sensitive label of 1–20 characters matching `[a-z][a-z0-9._-]*`. Rules add only fixed names to the existing local metrics. They never copy command arguments into labels. Use `FASTSH_NO_METRICS=1` to turn recording off.
 - Metrics describe each call. The first matching command in a chain supplies its label. Batches retain up to four operations and attribute the slowest job separately. A session start records the launch, including any initial wait. Later reads keep their own operation name.
+
+### Keeping a local daemon warm
+
+Some tools start a server for later commands. Closing it after the first command can disconnect a concurrent client. To keep a trusted server alive across MCP calls, add `managed_daemons` to your own preferences file.
+
+```json
+{
+  "managed_daemons": [
+    {
+      "program": "C:/Tools/example/server.exe",
+      "workers": ["C:/Tools/example/worker.exe", "C:/Windows/System32/conhost.exe"]
+    }
+  ]
+}
+```
+
+Use absolute paths to trusted executables. Choose a dedicated server with its own idle timeout. Avoid listing a general shell or interpreter as the server. Windows sometimes starts a console host for a worker. Include its system path only if needed. Missing binaries disable that rule until the next restart.
+
+The rule applies to successful external commands in `run` and `run_batch` after both output pipes close. Exactly one server must remain, with only listed worker images alongside it. The entire job stays under fastsh's control. It ends when the server exits or fastsh closes. Up to eight jobs can stay warm per MCP process. Failed launches, timeouts, unrecognized helpers, CLI invocations, sessions and servers with `--root` or `FASTSH_ROOT` retain their usual cleanup behavior.
 
 ### Environment variables
 

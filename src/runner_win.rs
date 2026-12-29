@@ -7,7 +7,7 @@ use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -3858,6 +3858,12 @@ impl ManagedChild {
                     let should_reap = pipes_done
                         || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
                     if should_reap {
+                        if pipes_done
+                            && primary_exit_code == Some(0)
+                            && retain_managed_daemon(&self.job, abort_flag, deadline)
+                        {
+                            break;
+                        }
                         reaped_helpers = count_non_console_helpers(&helper_pids);
                         reaped_done = true;
                         reap_deadline = None;
@@ -4113,6 +4119,99 @@ fn open_job_member(pid: u32, job: &OwnedHandle) -> Option<OwnedHandle> {
     (ok != 0 && member != 0).then_some(handle)
 }
 
+/// Keep ownership of a detached, explicitly trusted daemon. The job still has
+/// KILL_ON_JOB_CLOSE, including if the MCP host exits without a clean shutdown.
+fn retain_managed_daemon(
+    job: &Arc<OwnedHandle>,
+    abort: &AtomicBool,
+    deadline: Option<Instant>,
+) -> bool {
+    const LIMIT: usize = 8;
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    let rules = &crate::config::get().managed_daemons;
+    if rules.is_empty() || LIVE.load(Ordering::Relaxed) >= LIMIT {
+        return false;
+    }
+
+    let Some(mut members) = daemon_job_members(job) else {
+        return false;
+    };
+    let Some(index) = rules.iter().find_map(|rule| {
+        let pos = members.iter().position(|(_, image)| *image == rule.program)?;
+        members
+            .iter()
+            .enumerate()
+            .all(|(i, (_, image))| i == pos || rule.workers.contains(image))
+            .then_some(pos)
+    }) else {
+        return false;
+    };
+    if abort.load(Ordering::Acquire) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return false;
+    }
+
+    // One sleeping waiter per job, bounded across concurrent MCP requests.
+    // If the daemon exits, release its job so workers cannot outlive it.
+    if LIVE.fetch_add(1, Ordering::Relaxed) >= LIMIT {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    let (leader, _) = members.swap_remove(index);
+    let guard = Arc::clone(job);
+    let waiter = thread::Builder::new()
+        .name("daemon-wait".into())
+        .spawn(move || {
+            unsafe { WaitForSingleObject(leader.raw(), INFINITE) };
+            drop(guard);
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        });
+    if waiter.is_err() {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+// Job completion packets can lag behind process exit. Ask Windows directly,
+// pin each process and retry if a console host exits during the snapshot.
+fn daemon_job_members(job: &OwnedHandle) -> Option<Vec<(OwnedHandle, PathBuf)>> {
+    'snapshot: for _ in 0..3 {
+        let (list, complete) = job_process_ids(job);
+        if !complete || list.assigned != list.listed || list.listed == 0 {
+            return None;
+        }
+        let ids = list.ids.get(..list.listed as usize)?;
+        let mut members = Vec::with_capacity(ids.len());
+        for &pid in ids {
+            let Some(process) = open_job_member(pid as u32, job) else {
+                continue 'snapshot;
+            };
+            let mut buf = [0u16; 2048];
+            let mut len = buf.len() as u32;
+            let queried = unsafe {
+                QueryFullProcessImageNameW(process.raw(), 0, buf.as_mut_ptr(), &mut len)
+            };
+            if queried == 0 {
+                // A terminating console host can lose its image name before it
+                // leaves the job. Never grant an exception for an unknown image.
+                if unsafe { WaitForSingleObject(process.raw(), 10) } != 0 {
+                    return None;
+                }
+                continue 'snapshot;
+            }
+            let path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+            let image = crate::shell::fence::canonicalize_clean(&path).ok()?;
+            members.push((process, image));
+        }
+        if active_process_count(job) == Some(list.listed)
+            && members.iter().all(|(process, _)| !is_signalled(process))
+        {
+            return Some(members);
+        }
+    }
+    None
+}
+
 /// Number of live processes in `job`, or `None` if Windows cannot tell.
 pub(crate) fn active_process_count(job: &OwnedHandle) -> Option<u32> {
     if !job.is_valid() {
@@ -4131,35 +4230,40 @@ pub(crate) fn active_process_count(job: &OwnedHandle) -> Option<u32> {
     (ok != 0).then_some(info.ActiveProcesses)
 }
 
-/// Number of live processes in `job`, not counting the console hosts Windows adds.
-pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
-    // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the pointer-sized process IDs.
-    const MAX_IDS: usize = 256;
-    #[repr(C)]
-    struct IdList {
-        assigned: u32,
-        listed: u32,
-        ids: [usize; MAX_IDS],
-    }
-    if !job.is_valid() {
-        return 0;
-    }
-    let mut list = IdList {
+// JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the pointer-sized process IDs.
+#[repr(C)]
+struct JobProcessIds {
+    assigned: u32,
+    listed: u32,
+    ids: [usize; 256],
+}
+
+fn job_process_ids(job: &OwnedHandle) -> (JobProcessIds, bool) {
+    let mut list = JobProcessIds {
         assigned: 0,
         listed: 0,
-        ids: [0; MAX_IDS],
+        ids: [0; 256],
     };
+    if !job.is_valid() {
+        return (list, false);
+    }
     // A longer list fails with ERROR_MORE_DATA but still fills the buffer.
-    unsafe {
+    let complete = unsafe {
         QueryInformationJobObject(
             job.raw(),
             JobObjectBasicProcessIdList,
             (&raw mut list) as *mut c_void,
-            std::mem::size_of::<IdList>() as u32,
+            std::mem::size_of_val(&list) as u32,
             null_mut(),
-        );
-    }
-    let listed = (list.listed as usize).min(MAX_IDS);
+        )
+    };
+    (list, complete != 0)
+}
+
+/// Number of live processes in `job`, not counting the console hosts Windows adds.
+pub(crate) fn live_helper_count(job: &OwnedHandle) -> usize {
+    let (list, _) = job_process_ids(job);
+    let listed = (list.listed as usize).min(list.ids.len());
     let unlisted = (list.assigned as usize).saturating_sub(listed);
     list.ids[..listed]
         .iter()
@@ -4569,7 +4673,7 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
         ChildHooks::default(),
     );
 
-    // Dropping child triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and closes any remaining handles.
+    // The last job handle triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
     drop(child);
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);

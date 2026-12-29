@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 pub(crate) struct Config {
     pub show_timings: bool,
     pub metric_labels: Vec<MetricLabel>,
+    pub managed_daemons: Vec<ManagedDaemon>,
 }
 
 impl Default for Config {
@@ -16,6 +17,7 @@ impl Default for Config {
         Self {
             show_timings: true,
             metric_labels: Vec::new(),
+            managed_daemons: Vec::new(),
         }
     }
 }
@@ -25,6 +27,30 @@ impl Default for Config {
 pub(crate) struct MetricLabel {
     pub prefix: Vec<String>,
     pub label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedDaemon {
+    pub program: PathBuf,
+    #[serde(default)]
+    pub workers: Vec<PathBuf>,
+}
+
+impl ManagedDaemon {
+    fn paths(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        std::iter::once(&mut self.program).chain(&mut self.workers)
+    }
+
+    fn resolve(&mut self) -> bool {
+        self.paths().all(|path| {
+            let Ok(resolved) = crate::shell::fence::canonicalize_clean(path) else {
+                return false;
+            };
+            *path = resolved;
+            path.is_file()
+        }) && !self.workers.contains(&self.program)
+    }
 }
 
 impl Config {
@@ -47,6 +73,15 @@ impl Config {
                         && !s.contains(['/', '\\'])
                         && !s.chars().any(char::is_control)),
                 "invalid metric prefix"
+            );
+        }
+        for rule in &mut config.managed_daemons {
+            anyhow::ensure!(
+                rule.paths().all(|p| p.is_absolute()
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    && !p.to_string_lossy().contains(['*', '?'])),
+                "expected absolute executable paths"
             );
         }
         // Stable ordering makes the first of two equally specific rules win.
@@ -83,12 +118,18 @@ impl Config {
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 /// Read before starting the async runtime. Do not echo paths or user input to MCP clients.
-pub(crate) fn init() {
+pub(crate) fn init(allow_daemons: bool) {
     CONFIG.get_or_init(|| {
-        Config::load().unwrap_or_else(|_| {
+        let mut cfg = Config::load().unwrap_or_else(|_| {
             eprintln!("fastsh: cannot read or validate config.json, using defaults");
             Config::default()
-        })
+        });
+        if allow_daemons {
+            cfg.managed_daemons.retain_mut(ManagedDaemon::resolve);
+        } else {
+            cfg.managed_daemons.clear();
+        }
+        cfg
     });
 }
 
@@ -115,7 +156,7 @@ mod tests {
     #[test]
     fn defaults_are_backwards_compatible() {
         let cfg = Config::parse(b"{}").unwrap();
-        assert!(cfg.show_timings && cfg.metric_labels.is_empty());
+        assert!(cfg.show_timings && cfg.metric_labels.is_empty() && cfg.managed_daemons.is_empty());
         assert!(
             !Config::parse(br#"{"show_timings":false}"#)
                 .unwrap()
@@ -131,6 +172,9 @@ mod tests {
             r#"{"metric_labels":[{"prefix":["tool"],"label":"../private"}]}"#,
             r#"{"metric_labels":[{"prefix":["a/b"],"label":"check"}]}"#,
             r#"{"metric_labels":[{"prefix":[""],"label":"check"}]}"#,
+            r#"{"managed_daemons":[{"program":"server.exe"}]}"#,
+            r#"{"managed_daemons":[{"program":"C:/tools/*.exe"}]}"#,
+            r#"{"managed_daemons":[{"program":"C:/tools/server.exe","workers":["worker.exe"]}]}"#,
         ] {
             assert!(Config::parse(value.as_bytes()).is_err());
         }
