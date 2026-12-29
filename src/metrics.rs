@@ -2996,8 +2996,13 @@ fn definite_failure(cmd: &str, out: &RunOutput) -> Option<bool> {
     if out.timed_out {
         return Some(true);
     }
-    if out.exit_code == 1 && out.stderr.trim().is_empty() && !has_unquoted_list_operator(cmd) {
-        return None;
+    if out.exit_code == 1 && out.stderr.trim().is_empty() {
+        if out.completed_search_miss {
+            return Some(false);
+        }
+        if !has_unquoted_list_operator(cmd) {
+            return None;
+        }
     }
     Some(out.exit_code != 0)
 }
@@ -4822,6 +4827,7 @@ mod tests {
             web_raw_bytes: web_raw,
             web_hits: usize::from(web_raw > 0),
             web_cached_hits: cached,
+            completed_search_miss: false,
         }
     }
 

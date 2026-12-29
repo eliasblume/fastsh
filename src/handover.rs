@@ -161,6 +161,7 @@ fn unfinished(id: &str, text: String, dropped: u64, elapsed: Duration) -> RunOut
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,
+        completed_search_miss: false,
     };
     if dropped > 0 {
         add_hint(

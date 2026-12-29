@@ -4232,6 +4232,8 @@ struct ShellState {
     in_subshell: bool,
     /// The last failure came from such an ignored part.
     failure_exempt: bool,
+    /// Do not label a command list as a clean search miss after a different failure.
+    non_search_failure: bool,
     pipe_status: Vec<i32>,
     old_pwd: Option<PathBuf>,
     dir_stack: Vec<PathBuf>,
@@ -8145,6 +8147,9 @@ fn eval_stmt_list(
         let Flow::Next = flow else {
             return Ok(flow);
         };
+        if frame.last_status != 0 && !plain_search_miss(st, frame) {
+            frame.state.non_search_failure = true;
+        }
         settle_exemption(st, frame);
         let counts = frame.last_status != 0
             && frame.state.errexit_ignored == 0
@@ -12813,6 +12818,7 @@ pub(crate) fn run_compound_plan_sync(
             web_raw_bytes: 0,
             web_hits: 0,
             web_cached_hits: 0,
+            completed_search_miss: false,
         });
     }
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -12857,12 +12863,13 @@ pub(crate) fn run_compound_plan_sync(
         [Stmt::Simple(cmd)] if matches!(cmd.items.first(), Some(SimpleItem::Word(w)) if w == "fetch")
             && cmd.items.iter().all(|item| matches!(item, SimpleItem::Word(_)))));
     let res = run_route(route, cmd, &mut frame, stdin_cursor.as_mut(), &mut sink);
+    let completed_search_miss = matches!(res, Ok(true));
     if !is_single_fetch {
         stats.meta.lock().source_ref = None;
     }
     let tap = tapped.map(|t| t.close(&mut sink));
     let exit_code = match res {
-        Ok(()) => frame.last_status,
+        Ok(_) => frame.last_status,
         Err(e) => {
             if sink.stdout.is_empty() && sink.stderr.is_empty() {
                 return Err(e);
@@ -12922,25 +12929,45 @@ pub(crate) fn run_compound_plan_sync(
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+        completed_search_miss,
     })
 }
 
+fn plain_search_miss(stmt: &Stmt, frame: &PlanFrame) -> bool {
+    frame.last_status == 1
+        && matches!(stmt, Stmt::Simple(cmd)
+            if cmd.redirects.is_empty()
+                && matches!(cmd.items.first(), Some(SimpleItem::Word(name))
+                    if matches!(name.as_str(), "rg" | "grep")
+                        && !frame.functions.contains_key(name)))
+}
+
+/// Returns whether a command list finished normally on a search with no matches.
 fn run_route(
     route: Route,
     script: &str,
     frame: &mut PlanFrame,
     stdin: Option<&mut StdinCursor>,
     sink: &mut OutputBuf,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match route {
         Route::Native(stmts) => {
             let flow = eval_stmt_list(&stmts, frame, stdin, sink)?;
+            // A plain final search reached by normal completion is unambiguous.
+            // Never infer that a skipped command ran from its position in the text.
+            let search_miss = stmts.len() > 1
+                && matches!(flow, Flow::Next)
+                && frame.state.exit_trap.is_none()
+                && frame.state.err_trap.is_none()
+                && !frame.state.non_search_failure
+                && stmts.last().is_some_and(|stmt| plain_search_miss(stmt, frame));
             frame.finish_with(&flow);
-            run_exit_trap(frame, sink)
+            run_exit_trap(frame, sink)?;
+            Ok(search_miss)
         }
         Route::GitBash(bash) => {
             frame.last_status = run_in_git_bash(&bash, script, frame, stdin, sink)?;
-            Ok(())
+            Ok(false)
         }
         Route::Windows(dialect) => {
             frame.last_status = match run_in_windows_shell(&dialect, script, frame, stdin, sink) {
@@ -12950,7 +12977,7 @@ fn run_route(
                     2
                 }
             };
-            Ok(())
+            Ok(false)
         }
         Route::Refuse(msg) => Err(msg),
     }
@@ -13013,7 +13040,7 @@ pub(crate) fn run_plan_in_session(
         session_rt.live_sink.clone(),
     );
     match run_route(route, cmd, &mut frame, None, &mut sink) {
-        Ok(()) => frame.last_status,
+        Ok(_) => frame.last_status,
         Err(e) => {
             (session_rt.live_sink)(format!("{e}\n").as_bytes(), true);
             1

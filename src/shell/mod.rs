@@ -175,6 +175,18 @@ impl ExecStats {
     }
 }
 
+/// Bash leaves an unmatched glob literal. Keep the failing status, but tell
+/// the caller which operand needs attention instead of Win32's invalid name.
+fn read_operand_error(raw: &str, err: &std::io::Error) -> String {
+    let path = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32)
+        && path.contains(['*', '?'])
+    {
+        return "no files matched this wildcard (check the directory and pattern)".to_owned();
+    }
+    err.to_string()
+}
+
 /// Output of a single `run_command` execution.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
@@ -196,6 +208,9 @@ pub struct RunOutput {
     pub web_raw_bytes: usize,
     pub web_hits: usize,
     pub web_cached_hits: usize,
+    /// A native command list reached its final search, which found no matches.
+    /// Keep the original status for scripts and the CLI.
+    pub(crate) completed_search_miss: bool,
 }
 
 impl RunOutput {
@@ -889,6 +904,49 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn completed_search_misses_preserve_shell_status_without_failing_the_call() {
+        for (cmd, failure) in [
+            ("echo ok; rg absent /dev/null", false),
+            ("true\ngrep absent /dev/null", false),
+            ("rg none /dev/null; grep absent /dev/null", false),
+            ("false; rg absent /dev/null", true),
+            ("exit 1; rg absent /dev/null", true),
+            ("false && rg absent /dev/null", true),
+            ("set -e; false; rg absent /dev/null", true),
+            ("echo warning >&2; rg absent /dev/null", true),
+            ("echo ok; rg() { return 1; }; rg absent", true),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}: {result:?}");
+            assert_eq!(crate::metrics::is_command_failure(cmd, &result), failure, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unmatched_globs_name_the_problem_and_keep_valid_operands() {
+        let base = std::env::temp_dir().join(format!("fastsh_glob_miss_{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("match.txt"), "needle\n").unwrap();
+        let cwd = base.to_string_lossy();
+        for cmd in [
+            "rg needle match.txt absent*.txt",
+            "rg --files absent*.txt",
+            "cat match.txt absent*.txt",
+            "ls absent*.txt",
+            "wc -l absent*.txt",
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_ne!(out.exit_code, 0, "{cmd}");
+            assert!(out.stderr.contains("absent*.txt") && out.stderr.contains("wildcard"), "{cmd}: {out:?}");
+            if cmd.contains("match.txt") {
+                assert!(out.stdout.contains("needle"), "{cmd}: {out:?}");
+            }
+        }
+        fs::remove_file(base.join("match.txt")).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 
     #[tokio::test]

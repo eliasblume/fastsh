@@ -5156,6 +5156,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,
+        completed_search_miss: false,
     }
 }
 
@@ -5228,6 +5229,7 @@ fn direct_run_output(
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+        completed_search_miss: false,
     }
 }
 
@@ -6986,6 +6988,7 @@ async fn run_command_core(
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+        completed_search_miss: false,
     })
 }
 

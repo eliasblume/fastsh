@@ -1327,7 +1327,19 @@ impl WorkspaceWalk {
                     let e = match entry {
                         Ok(e) => e,
                         Err(err) => {
-                            wf.local_errs.push(err.to_string());
+                            let mut cause = &err;
+                            while let ignore::Error::WithDepth { err, .. } = cause {
+                                cause = err;
+                            }
+                            let message = match (cause, err.io_error()) {
+                                (ignore::Error::WithPath { path, .. }, Some(io))
+                                    if io.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32) => {
+                                    let name = path.to_string_lossy();
+                                    format!("{name}: {}", super::read_operand_error(&name, io))
+                                }
+                                _ => err.to_string(),
+                            };
+                            wf.local_errs.push(message);
                             return WalkState::Continue;
                         }
                     };
