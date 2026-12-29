@@ -1348,6 +1348,7 @@ fn output(start: Instant, stdout: String, stderr: String, exit_code: i32) -> Run
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,
+        completed_search_miss: false,
     }
 }
 

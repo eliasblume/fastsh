@@ -422,7 +422,8 @@ pub(super) fn run_ls_sync(
                 }
             }
             Err(e) => {
-                err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
+                let error = super::read_operand_error(t, &e);
+                err.push_str(&format!("ls: cannot access '{t}': {error}\n"));
                 exit_code = 2;
             }
         }
@@ -902,7 +903,8 @@ pub(super) fn run_cat_sync(
                         }
                     }
                     Err(e) => {
-                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                        let error = super::read_operand_error(&path_str, &e);
+                        let _ = stderr.write_line(&format!("cat: {path_str}: {error}"));
                         exit_code = 1;
                     }
                 }
@@ -924,7 +926,8 @@ pub(super) fn run_cat_sync(
             match File::open(&full) {
                 Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
                 Err(e) => {
-                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                    let error = super::read_operand_error(&path_str, &e);
+                    let _ = stderr.write_line(&format!("cat: {path_str}: {error}"));
                     exit_code = 1;
                     continue;
                 }
@@ -2115,7 +2118,7 @@ fn count_wc_file(
                 ..Default::default()
             })
         }
-        Err(e) => return Err(format!("wc: {display}: {e}")),
+        Err(e) => return Err(format!("wc: {display}: {}", super::read_operand_error(display, &e))),
     };
     count_wc_reader(&mut file, display, need_words, need_chars, need_max, abort_flag)?
         .ok_or_else(|| "wc: aborted".to_string())

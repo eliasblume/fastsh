@@ -825,6 +825,7 @@ impl FastshMcp {
                     web_raw_bytes: 0,
                     web_hits: 0,
                     web_cached_hits: 0,
+                    completed_search_miss: false,
                 };
                 let measured = output::FormattedOutput {
                     text: msg.clone(),
@@ -1771,6 +1772,7 @@ mod tests {
             web_raw_bytes: 0,
             web_hits: 0,
             web_cached_hits: 0,
+            completed_search_miss: false,
         };
 
         // 1. Redirected stdout (`stdout_is_tty = false`): clean stdout, no footnote on either stream
@@ -1833,6 +1835,7 @@ mod tests {
             web_raw_bytes: big_md.len(),
             web_hits: 1,
             web_cached_hits: 1,
+            completed_search_miss: false,
         };
 
         // 1. Default CLI `fetch <url>` produces the compact structural map (matching MCP `run`).
@@ -2757,6 +2760,7 @@ mod tests {
             web_raw_bytes: 0,
             web_hits: 0,
             web_cached_hits: 0,
+            completed_search_miss: false,
         };
         assert!(metrics::is_command_failure("false && grep foo a.txt", &fake_miss));
         assert!(metrics::is_command_failure("grep NEVER a.txt && echo yes", &fake_miss));
