@@ -135,9 +135,8 @@ pub(crate) fn enforce_wire_budget<F: FnMut(usize) -> String>(
     if max_wire_bytes == 0 {
         return String::new();
     }
-    let mut budget = raw_cap;
-    let mut out = render(budget);
-    let mut escaped = json_escaped_len(&out);
+    let out = render(raw_cap);
+    let escaped = json_escaped_len(&out);
     if escaped <= max_wire_bytes {
         return if scan_unclosed_fence(&out).is_some() {
             trim_utf8_fence_safe_to_wire_budget(&out, max_wire_bytes)
@@ -145,6 +144,18 @@ pub(crate) fn enforce_wire_budget<F: FnMut(usize) -> String>(
             out
         };
     }
+    shrink_to_wire_budget(raw_cap, max_wire_bytes, out, escaped, render)
+}
+
+// Start with the over-budget rendering so an expensive run or batch is never repeated at
+// the same cap just to measure its escaped length again.
+fn shrink_to_wire_budget(
+    mut budget: usize,
+    max_wire_bytes: usize,
+    mut out: String,
+    mut escaped: usize,
+    mut render: impl FnMut(usize) -> String,
+) -> String {
     if budget == 0 {
         budget = out.len().max(1);
     }
@@ -300,9 +311,14 @@ pub(crate) fn render_within_wire<F: FnMut(usize) -> FormattedOutput>(
     with_shared_spill(|| {
         let mut out = render(cap);
         if let Some(wire_cap) = antigravity_wire_cap(cap) {
-            if json_escaped_len(&out.text) > wire_cap {
+            // Even a control byte escaped as \u00XX costs at most six wire bytes.
+            if out.text.len() <= wire_cap / 6 {
+                return out;
+            }
+            let escaped = json_escaped_len(&out.text);
+            if escaped > wire_cap {
                 let mut spilled = out.spilled;
-                out.text = enforce_wire_budget(cap, wire_cap, |b| {
+                out.text = shrink_to_wire_budget(cap, wire_cap, out.text, escaped, |b| {
                     let pass = render(b);
                     spilled |= pass.spilled;
                     pass.text
@@ -2101,10 +2117,6 @@ impl<'a> StreamBody<'a> {
         !self.stdout.is_empty() && !self.stderr.is_empty()
     }
 
-    pub(crate) fn ends_with_newline(&self) -> bool {
-        !self.is_empty()
-    }
-
     pub(crate) fn combined_len(&self) -> usize {
         let mut len = 0usize;
         if !self.stdout.is_empty() {
@@ -2252,26 +2264,25 @@ pub fn format_capped_run_measured_for_cmd(
     max_bytes: usize,
     compact: bool,
 ) -> FormattedOutput {
-    let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    // Only folding and overflow depend on the command. Skip shell parsing for fitting plain runs.
+    let classify = || cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
+    let codec = compact.then(classify);
+    let streams =
+        StreamBody::from_run_for_codec(out, compact, codec.as_ref().unwrap_or(&OutputCodec::Auto));
     let timing_footer = out.timing_footer();
-    let body_len = streams.combined_len();
-    let sep_len = usize::from(!timing_footer.is_empty() && body_len > 0 && !streams.ends_with_newline());
-    let raw_bytes = body_len + sep_len + timing_footer.len();
+    // Nonempty combined streams always end in a newline, before any fence repair.
+    let raw_bytes = streams.combined_len() + timing_footer.len();
 
     if max_bytes == 0 || raw_bytes <= max_bytes {
-        let body_raw = streams.render_combined();
-        let body_closed = close_unclosed_fence_str(&body_raw);
-        let need_sep = !timing_footer.is_empty() && !body_closed.is_empty() && !body_closed.ends_with('\n');
-        let total_len = body_closed.len() + usize::from(need_sep) + timing_footer.len();
-        if max_bytes == 0 || total_len <= max_bytes {
-            let mut text = String::with_capacity(total_len);
-            text.push_str(&body_closed);
-            if need_sep {
-                text.push('\n');
-            }
-            text.push_str(&timing_footer);
-            let sent_bytes = text.len();
+        let mut text = String::with_capacity(raw_bytes);
+        streams.push_combined_into(&mut text);
+        let mut text = close_unclosed_fence(text);
+        if !timing_footer.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&timing_footer);
+        let sent_bytes = text.len();
+        if max_bytes == 0 || sent_bytes <= max_bytes {
             return FormattedOutput {
                 text,
                 raw_bytes,
@@ -2281,6 +2292,7 @@ pub fn format_capped_run_measured_for_cmd(
         }
     }
 
+    let codec = codec.unwrap_or_else(classify);
     let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() || timing_footer.is_empty() {
         timing_footer.clone()
@@ -4017,11 +4029,12 @@ pub fn format_budgeted_batch_measured(
     total_budget: usize,
     compact: bool,
 ) -> FormattedOutput {
-    let codecs: Vec<OutputCodec> = jobs
-        .iter()
-        .map(|j| classify_command_codec(&j.cmd))
-        .collect();
-    let mut headers = Vec::with_capacity(jobs.len());
+    let classify_jobs = || {
+        jobs.iter()
+            .map(|j| classify_command_codec(&j.cmd))
+            .collect::<Vec<_>>()
+    };
+    let codecs = compact.then(classify_jobs);
     let mut streams_list: Vec<StreamBody> = Vec::with_capacity(jobs.len());
     let mut footers = Vec::with_capacity(jobs.len());
     let mut src_refs: Vec<Option<&SourceRef>> = Vec::with_capacity(jobs.len());
@@ -4044,10 +4057,9 @@ pub fn format_budgeted_batch_measured(
             })
             .collect()
     };
-    headers.extend(build_headers(MAX_CMD_HEADER_CHARS));
+    let mut headers = build_headers(MAX_CMD_HEADER_CHARS);
 
     for (idx, res) in batch.results.iter().enumerate() {
-        let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
         match res {
             Ok(run) => {
                 if run.used_external {
@@ -4061,6 +4073,10 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
+                let codec = codecs
+                    .as_ref()
+                    .and_then(|list| list.get(idx))
+                    .unwrap_or(&OutputCodec::Auto);
                 streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
@@ -4090,11 +4106,12 @@ pub fn format_budgeted_batch_measured(
     // Intra-batch dedup (`[same as #k]`) for byte-identical successful jobs and identical
     // non-skipped validation errors: applied ONLY when `compact == true` or under batch overflow,
     // never altering fitting default (`compact == false`) output.
-    let mut dup_of: Vec<Option<usize>> = vec![None; streams_list.len()];
+    let mut dup_of = Vec::new();
     let use_batch_dedup = compact || (total_budget > 0 && raw_len > total_budget);
     if use_batch_dedup {
+        dup_of.resize(streams_list.len(), None);
         for i in 0..streams_list.len() {
-            if streams_list[i].combined_len() <= "[same as #1]\n".len() {
+            if body_lens[i] <= "[same as #1]\n".len() {
                 continue;
             }
             match batch.results.get(i) {
@@ -4102,12 +4119,12 @@ pub fn format_budgeted_batch_measured(
                     for j in 0..i {
                         if !exit_failed_flags[j]
                             && matches!(batch.results.get(j), Some(Ok(_)))
-                            && streams_list[j].combined_len() == streams_list[i].combined_len()
+                            && body_lens[j] == body_lens[i]
                             && streams_list[j].stdout == streams_list[i].stdout
                             && streams_list[j].stderr == streams_list[i].stderr
                         {
                             let marker_len = format!("[same as #{}]\n", j + 1).len();
-                            if streams_list[i].combined_len() > marker_len {
+                            if body_lens[i] > marker_len {
                                 dup_of[i] = Some(j);
                             }
                             break;
@@ -4122,7 +4139,7 @@ pub fn format_budgeted_batch_measured(
                     for j in 0..i {
                         if matches!(batch.results.get(j), Some(Err(err_j)) if err_j == err_i) {
                             let marker_len = format!("[same as #{}]\n", j + 1).len();
-                            if streams_list[i].combined_len() > marker_len {
+                            if body_lens[i] > marker_len {
                                 dup_of[i] = Some(j);
                             }
                             break;
@@ -4161,11 +4178,6 @@ pub fn format_budgeted_batch_measured(
     if total_budget == 0 || raw_len <= total_budget {
         // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
         // (combined bodies always end with `\n` when non-empty).
-        let full_uncollapsed_len = headers.iter().map(|h| h.len()).sum::<usize>()
-            + body_lens.iter().sum::<usize>()
-            + footers.iter().map(|f| f.len()).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
-            + batch_footer.len();
         let mut text = String::with_capacity(raw_len);
         for i in 0..jobs.len() {
             if i > 0 {
@@ -4199,7 +4211,7 @@ pub fn format_budgeted_batch_measured(
             let len = text.len();
             return FormattedOutput {
                 text,
-                raw_bytes: full_uncollapsed_len.max(len),
+                raw_bytes: raw_len.max(len),
                 sent_bytes: len,
                 spilled: false,
             };
@@ -4207,7 +4219,7 @@ pub fn format_budgeted_batch_measured(
     }
 
     // Record the exact 0-based line offset of each job body, then stream the raw output straight
-    // into the spill file (no full-batch render copy). `raw_full_bytes` is exact: `body_lens`
+    // into the spill file (no full-batch render copy). `raw_len` is exact: `body_lens`
     // are the byte lengths `write_combined_to` emits.
     let mut job_line_offsets = Vec::with_capacity(jobs.len());
     let mut cur_lines = 0usize;
@@ -4220,11 +4232,6 @@ pub fn format_budgeted_batch_measured(
         cur_lines += streams_list[i].combined_line_count();
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
-    let raw_full_bytes = headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len()).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
-        + batch_footer.len();
     let spill_res = save_overflow_file_registered_with_writer(|w| {
         for i in 0..jobs.len() {
             if i > 0 {
@@ -4300,6 +4307,7 @@ pub fn format_budgeted_batch_measured(
         },
         None => JumpHint::None,
     };
+    let codecs = codecs.unwrap_or_else(classify_jobs);
     let render_open_body = |i: usize, share: usize| {
         if let Some(k) = dup_of.get(i).copied().flatten() {
             let marker = format!("[same as #{}]", k + 1);
@@ -4385,7 +4393,7 @@ pub fn format_budgeted_batch_measured(
         let sent_bytes = assembled.len();
         return FormattedOutput {
             text: assembled,
-            raw_bytes: raw_full_bytes,
+            raw_bytes: raw_len,
             sent_bytes,
             spilled: true,
         };
@@ -4427,7 +4435,7 @@ pub fn format_budgeted_batch_measured(
             let sent_bytes = retry_reserved.len();
             return FormattedOutput {
                 text: retry_reserved,
-                raw_bytes: raw_full_bytes,
+                raw_bytes: raw_len,
                 sent_bytes,
                 spilled: true,
             };
@@ -4450,7 +4458,7 @@ pub fn format_budgeted_batch_measured(
             } else {
                 b.clone()
             };
-            close_unclosed_fence_str(&shrunk).into_owned()
+            close_unclosed_fence(shrunk)
         })
         .collect();
     let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
@@ -4458,7 +4466,7 @@ pub fn format_budgeted_batch_measured(
         let sent_bytes = retry.len();
         return FormattedOutput {
             text: retry,
-            raw_bytes: raw_full_bytes,
+            raw_bytes: raw_len,
             sent_bytes,
             spilled: true,
         };
@@ -4479,7 +4487,7 @@ pub fn format_budgeted_batch_measured(
     let sent_bytes = text.len();
     FormattedOutput {
         text,
-        raw_bytes: raw_full_bytes,
+        raw_bytes: raw_len,
         sent_bytes,
         spilled: true,
     }
@@ -4514,6 +4522,26 @@ mod tests {
     fn strip_ansi_removes_colors_and_osc() {
         let raw = "\x1b[31merror\x1b[0m: plain \x1b]0;title\x07text\n";
         assert_eq!(strip_ansi(raw), "error: plain text\n");
+    }
+
+    #[test]
+    fn fitting_exact_run_preserves_streams_and_counts_fence_repair_separately() {
+        let mut run = mk_run("\x1b[32mλ\x1b[0m\r\nλ\r\nλ\r\n~~~text");
+        run.stderr = "warning".into();
+        run.hint = Some("check input".into());
+        let footer = run.timing_footer();
+        let body = "λ\r\nλ\r\nλ\r\n~~~text\n[stderr]\nwarning\n";
+        let expected = format!("{body}~~~\n{footer}");
+        for compact in [false, true] {
+            for cap in [0, expected.len()] {
+                let out =
+                    format_capped_run_measured_for_cmd(&run, Some("cat data.txt"), cap, compact);
+                assert_eq!(out.text, expected);
+                assert_eq!(out.raw_bytes, body.len() + footer.len());
+                assert_eq!(out.sent_bytes, expected.len());
+                assert!(!out.spilled);
+            }
+        }
     }
 
     #[test]
@@ -6227,6 +6255,26 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 "mismatch for byte 0x{b:02X}"
             );
         }
+    }
+
+    #[test]
+    fn wire_retry_reuses_first_render_and_shrinks_for_six_byte_escapes() {
+        let cap = DEFAULT_CONSERVATIVE_MCP_MTU_BYTES;
+        let mut budgets = Vec::new();
+        let out = render_within_wire(cap, |budget| {
+            budgets.push(budget);
+            FormattedOutput {
+                text: "\x01".repeat(budget),
+                raw_bytes: cap,
+                sent_bytes: budget,
+                spilled: budget < cap,
+            }
+        });
+        assert_eq!(budgets, [cap, ANTIGRAVITY_MAX_WIRE_BYTES / 6]);
+        assert_eq!(out.raw_bytes, cap);
+        assert_eq!(out.sent_bytes, out.text.len());
+        assert!(out.spilled);
+        assert!(json_escaped_len(&out.text) <= ANTIGRAVITY_MAX_WIRE_BYTES);
     }
 
     #[test]

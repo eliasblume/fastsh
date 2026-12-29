@@ -197,8 +197,6 @@ struct FileContentEntry {
     bytes: Arc<Vec<u8>>,
 }
 
-type PeekedContentEntry = (u64, u64, u64, u128, Arc<Vec<u8>>);
-
 // Without a watcher, equal length and write time do not prove equal bytes.
 // Check the bounded cached payload outside the shard lock, including EOF.
 fn disk_matches(path: &Path, bytes: &[u8]) -> bool {
@@ -300,9 +298,10 @@ impl ContentLru {
                 self.total_bytes = new_total;
                 return;
             }
-        }
-        if let Some(old) = self.map.remove(key.as_str()) {
-            self.total_bytes = self.total_bytes.saturating_sub(entry_cost_bytes(&old));
+            // Only a growing replacement needs removal before the CLOCK sweep.
+            if let Some(old) = self.map.remove(key.as_str()) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry_cost_bytes(&old));
+            }
         }
         // Saturating CLOCK (usage count up to MAX_CLOCK_REF): resists multi-cache-size cold scans
         // while allowing formerly hot entries to decay cleanly when idle.
@@ -466,18 +465,8 @@ impl ContentLru {
         }
     }
 
-    fn peek_entry(&self, key: &str) -> Option<PeekedContentEntry> {
-        let hit = self.map.get(key)?;
-        if hit.is_binary {
-            return None;
-        }
-        Some((
-            hit.watcher_id,
-            hit.content_epoch,
-            hit.size,
-            hit.mtime_ns,
-            hit.bytes.clone(),
-        ))
+    fn peek_entry(&self, key: &str) -> Option<&FileContentEntry> {
+        self.map.get(key).filter(|entry| !entry.is_binary)
     }
 
     fn contains_key(&self, key: &str) -> bool {
@@ -815,18 +804,24 @@ fn lru_key_into(p: &Path, buf: &mut String) {
     } else {
         ("", s.as_ref())
     };
+    // Locate ASCII separators in bytes and copy whole UTF-8 components. Fold
+    // ASCII once on the assembled key, leaving non-ASCII names untouched.
+    buf.reserve(prefix.len() + raw.len());
     buf.push_str(prefix);
-    let mut first = true;
-    for seg in raw.split(['\\', '/']) {
+    let mut start = 0;
+    let separators = memchr::memchr2_iter(b'\\', b'/', raw.as_bytes());
+    for end in separators.chain(std::iter::once(raw.len())) {
+        let seg = &raw[start..end];
+        start = end + 1;
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if !first {
+        if buf.len() > prefix.len() {
             buf.push('\\');
         }
-        first = false;
-        buf.extend(seg.chars().map(|c| c.to_ascii_lowercase()));
+        buf.push_str(seg);
     }
+    buf.make_ascii_lowercase();
     if prefix.is_empty() && buf.len() == 2 && buf.as_bytes()[1] == b':' {
         buf.push('\\');
     }
@@ -2183,70 +2178,48 @@ impl WorkspaceCache {
         if self.path_has_case_sensitive_component(&canon) {
             return None;
         }
-        enum Lookup {
-            Hit(Arc<Vec<u8>>),
-            VerifyUnwatched(String, u64, u128, Arc<Vec<u8>>),
-            Miss,
-        }
-        let outcome = with_lru_key(&canon, |key| {
-            let dw_opt = self.covering_watcher_for_lkey(key);
+        with_lru_key(&canon, |key| {
             let shard = self.content_shard(key);
-            if let Some(dw) = dw_opt {
-                let cur_ep = dw.reset_epoch.load(Ordering::Acquire);
+            let (size, mtime_ns, bytes) = {
+                let watcher = self.covering_watcher_for_lkey(key);
+                let tag = watcher
+                    .as_ref()
+                    .map(|dw| (dw.id, dw.reset_epoch.load(Ordering::Acquire)));
                 let guard = shard.lru.read();
-                let Some((watcher_id, content_epoch, size, mtime_ns, bytes)) = guard.peek_entry(key)
-                else {
-                    return Lookup::Miss;
-                };
-                if watcher_id == dw.id {
-                    if content_epoch == cur_ep {
-                        guard.mark_referenced(key);
-                        shard.hits.fetch_add(1, Ordering::Relaxed);
-                        return Lookup::Hit(bytes);
+                let entry = guard.peek_entry(key)?;
+                if entry.watcher_id != 0 {
+                    let (id, epoch) = tag?;
+                    if entry.watcher_id != id {
+                        return None;
                     }
-                    shard.misses.fetch_add(1, Ordering::Relaxed);
-                    return Lookup::Miss;
-                }
-                if watcher_id == 0 {
-                    return Lookup::VerifyUnwatched(key.to_string(), size, mtime_ns, bytes);
-                }
-                Lookup::Miss
-            } else {
-                let guard = shard.lru.read();
-                let Some((watcher_id, _, size, mtime_ns, bytes)) = guard.peek_entry(key) else {
-                    return Lookup::Miss;
-                };
-                if watcher_id == 0 {
-                    Lookup::VerifyUnwatched(key.to_string(), size, mtime_ns, bytes)
-                } else {
-                    Lookup::Miss
-                }
-            }
-        });
-
-        match outcome {
-            Lookup::Hit(bytes) => Some(bytes),
-            Lookup::Miss => None,
-            Lookup::VerifyUnwatched(key, size, mtime_ns, bytes) => {
-                // Unwatched entry (watcher_id == 0): never serve unchecked; verify disk metadata outside lock.
-                let meta = fs::symlink_metadata(&canon).ok()?;
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & 0x0400) != 0
-                    || !meta.is_file()
-                {
-                    return None;
-                }
-                let shard = self.content_shard(&key);
-                if metadata_sig(&meta) == (size, mtime_ns) && disk_matches(&canon, &bytes) {
-                    shard.lru.read().mark_referenced(&key);
+                    if entry.content_epoch != epoch {
+                        shard.misses.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    ContentLru::touch_entry(entry);
                     shard.hits.fetch_add(1, Ordering::Relaxed);
-                    Some(bytes)
-                } else {
-                    shard.misses.fetch_add(1, Ordering::Relaxed);
-                    None
+                    return Some(entry.bytes.clone());
                 }
+                (entry.size, entry.mtime_ns, entry.bytes.clone())
+            };
+
+            // Keep the scratch key, but release the shard before checking disk.
+            let meta = fs::symlink_metadata(&canon).ok()?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & 0x0400) != 0
+                || !meta.is_file()
+            {
+                return None;
             }
-        }
+            if metadata_sig(&meta) == (size, mtime_ns) && disk_matches(&canon, &bytes) {
+                shard.lru.read().mark_referenced(key);
+                shard.hits.fetch_add(1, Ordering::Relaxed);
+                Some(bytes)
+            } else {
+                shard.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        })
     }
 
     /// Reads file bytes with metadata validation against the hot CLOCK cache.
@@ -3432,6 +3405,25 @@ mod tests {
 
         cache.unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lru_key_reuses_buffer_without_folding_unicode_or_resolving_parents() {
+        let mut key = String::new();
+        for (path, expected) in [
+            (r"\\?\UNC\Host\Share/./ÄBC\\文件.RS/", r"\\host\share\Äbc\文件.rs"),
+            (r"//Host//Share///", r"\\host\share"),
+            (r"C:\Repo\..\SIBLING\.git", r"c:\repo\..\sibling\.git"),
+            (r"\\?\D:\.\", r"d:\"),
+            (r"/./DIR//", r"\dir"),
+            (r".\..\.x", r"..\.x"),
+            (r"/", r"\"),
+            (".", ""),
+            ("", ""),
+        ] {
+            lru_key_into(Path::new(path), &mut key);
+            assert_eq!(key, expected, "path {path:?}");
+        }
     }
 
     #[test]

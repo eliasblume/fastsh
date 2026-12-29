@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use deno_task_shell::parser::{
@@ -7208,6 +7208,56 @@ fn null_stdin_reader() -> ShellPipeReader {
     }
 }
 
+/// A direct built-in can fill either pipe before it closes the other, and can
+/// itself dispatch another built-in. Reuse only *idle* readers: queuing a drain
+/// behind another command (or its parent) can deadlock the writer.
+struct CaptureReader {
+    input: mpsc::SyncSender<(ShellPipeReader, bool)>,
+    output: mpsc::Receiver<(Vec<u8>, u64)>,
+}
+
+static IDLE_CAPTURE_READERS: parking_lot::Mutex<Vec<CaptureReader>> =
+    parking_lot::Mutex::new(Vec::new());
+
+impl CaptureReader {
+    fn spawn() -> Self {
+        let (input, jobs) = mpsc::sync_channel::<(ShellPipeReader, bool)>(1);
+        let (results, output) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for (reader, raw_mode) in jobs {
+                let mut writer =
+                    CappedWriter::with_mode(runner_win::MAX_PIPE_CAPTURE_BYTES, raw_mode);
+                let _ = reader.pipe_to(&mut writer);
+                if results.send(writer.into_vec_with_dropped()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { input, output }
+    }
+
+    fn start(reader: ShellPipeReader, raw_mode: bool) -> Self {
+        let idle = IDLE_CAPTURE_READERS.lock().pop();
+        let worker = idle.unwrap_or_else(Self::spawn);
+        // A disconnected worker also closes its result channel.
+        let _ = worker.input.send((reader, raw_mode));
+        worker
+    }
+
+    fn finish(self) -> (Vec<u8>, u64) {
+        let Ok(result) = self.output.recv() else {
+            return (Vec::new(), 0);
+        };
+        // Retain at most four pairs across calls. Dropping the sender stops
+        // any excess reader after a burst, or on unwind in the caller.
+        let mut idle = IDLE_CAPTURE_READERS.lock();
+        if idle.len() < 8 {
+            idle.push(self);
+        }
+        result
+    }
+}
+
 /// Runs `f` with capped stdout/stderr capture pipes on the calling thread.
 /// Returns `(code, stdout, stderr, dropped_stdout, dropped_stderr)`.
 fn capture_pipes<F>(
@@ -7222,24 +7272,13 @@ where
     let (out_r, mut out_w) = pipe();
     let (err_r, mut err_w) = pipe();
 
-    std::thread::scope(|s| {
-        let t_out = s.spawn(move || {
-            let mut writer = CappedWriter::with_mode(runner_win::MAX_PIPE_CAPTURE_BYTES, raw_mode);
-            let _ = out_r.pipe_to(&mut writer);
-            writer.into_vec_with_dropped()
-        });
-        let t_err = s.spawn(move || {
-            let mut writer = CappedWriter::with_mode(runner_win::MAX_PIPE_CAPTURE_BYTES, raw_mode);
-            let _ = err_r.pipe_to(&mut writer);
-            writer.into_vec_with_dropped()
-        });
-        let code = f(stdin, &mut out_w, &mut err_w);
-        drop(out_w);
-        drop(err_w);
-        let (out_bytes, d_out) = t_out.join().unwrap_or_default();
-        let (err_bytes, d_err) = t_err.join().unwrap_or_default();
-        (code, out_bytes, err_bytes, d_out, d_err)
-    })
+    let stdout = CaptureReader::start(out_r, raw_mode);
+    let stderr = CaptureReader::start(err_r, raw_mode);
+    let code = f(stdin, &mut out_w, &mut err_w);
+    drop((out_w, err_w));
+    let (out_bytes, d_out) = stdout.finish();
+    let (err_bytes, d_err) = stderr.finish();
+    (code, out_bytes, err_bytes, d_out, d_err)
 }
 
 /// Raw variant of [`run_with_captured_pipes`]: never decodes and never touches
@@ -7511,6 +7550,47 @@ fn dispatch_subcommand_top(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn capture_readers_keep_repeated_commands_and_streams_separate() {
+        for marker in [0xff, 0, 0x80] {
+            let (stdin, mut input) = pipe();
+            input.write_all(&[marker]).unwrap();
+            drop(input);
+            let payload = vec![marker; 128 * 1024];
+            let (code, out, err, lost_out, lost_err) = capture_pipes(Some(stdin), true, |i, o, e| {
+                let mut byte = [0];
+                std::io::Read::read_exact(&mut PipeReadAdapter(i), &mut byte).unwrap();
+                o.write_all(&byte).unwrap();
+                e.write_all(&payload).unwrap();
+                o.write_all(&payload).unwrap();
+                e.write_all(b"end").unwrap();
+                7
+            });
+            assert_eq!((code, lost_out, lost_err), (7, 0, 0));
+            assert_eq!(out[0], marker);
+            assert_eq!(&out[1..], payload.as_slice());
+            assert_eq!(err.strip_suffix(b"end"), Some(payload.as_slice()));
+        }
+        let empty = capture_pipes(None, false, |_, _, _| 0);
+        assert_eq!(empty, (0, Vec::new(), Vec::new(), 0, 0));
+    }
+
+    #[test]
+    fn nested_capture_can_exceed_the_idle_reader_limit() {
+        fn nested(depth: u8) {
+            let got = capture_pipes(None, true, |_, out, err| {
+                out.write_all(&[depth]).unwrap();
+                if depth > 0 {
+                    nested(depth - 1);
+                }
+                err.write_all(&[depth + 1]).unwrap();
+                0
+            });
+            assert_eq!(got, (0, vec![depth], vec![depth + 1], 0, 0));
+        }
+        nested(5);
+    }
 
     fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
         let mut writer = CappedWriter::new(cap);

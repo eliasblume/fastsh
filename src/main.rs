@@ -458,39 +458,25 @@ impl FastshMcp {
         self.metrics_writer.clone()
     }
 
-    fn record_client_from_ctx(
-        &self,
-        ctx: &rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Option<String> {
-        let info = ctx.client_info()?;
-        let resolved = resolve_client_info(&info);
-        let budget = resolve_budget_client_info(&info);
-        let _ = self.client_name.set(resolved.clone());
-        let _ = self.budget_client_name.set(budget);
-        Some(resolved)
-    }
-
-    fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
-        if let Some(resolved) = self.record_client_from_ctx(ctx) {
-            return resolved;
+    fn record_client(&self, info: &rmcp::model::Implementation) -> (String, String) {
+        let (client, budget) = resolve_client_info(info);
+        if self.client_name.get().is_none() {
+            let _ = self.client_name.set(client.clone());
         }
-        self.client_name
-            .get()
-            .cloned()
-            .unwrap_or_else(|| metrics::resolve_mcp_client(""))
-    }
-
-    fn budget_client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
-        if let Some(info) = ctx.client_info() {
-            let budget = resolve_budget_client_info(&info);
+        if self.budget_client_name.get().is_none() {
             let _ = self.budget_client_name.set(budget.clone());
-            let _ = self.client_name.set(resolve_client_info(&info));
-            return budget;
         }
-        self.budget_client_name
-            .get()
-            .cloned()
-            .unwrap_or_else(|| "other".to_string())
+        (client, budget)
+    }
+
+    fn clients_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (String, String) {
+        if let Some(info) = ctx.client_info() {
+            // Inline request identity can change on an established connection.
+            return self.record_client(&info);
+        }
+        let client = self.client_name.get().cloned().unwrap_or_else(|| metrics::resolve_mcp_client(""));
+        let budget = self.budget_client_name.get().cloned().unwrap_or_else(|| "other".to_string());
+        (client, budget)
     }
 }
 
@@ -508,32 +494,26 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
     None
 }
 
-/// Resolves budget eligibility strictly from explicit MCP `clientInfo` recognition.
-/// Ambient environment variables (e.g. `CODEX_THREAD_ID`) must never upgrade an
-/// unrecognized client above the conservative 8,800 B default.
-fn resolve_budget_client_info(info: &rmcp::model::Implementation) -> String {
-    if let Some(c) = explicit_client_from_info(info) {
-        return metrics::resolve_mcp_client(&c);
+/// Resolve both names once. Ambient detection may label metrics but must never
+/// raise the budget of an unrecognized client.
+fn resolve_client_info(info: &rmcp::model::Implementation) -> (String, String) {
+    if let Some(mut name) = explicit_client_from_info(info) {
+        // Only the embedded DSH client needs runtime markers to disambiguate Strata.
+        if name == "dsh" {
+            name = metrics::resolve_mcp_client(&name);
+        }
+        return (name.clone(), name);
     }
-    "other".to_string()
-}
-
-fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
-    if let Some(c) = explicit_client_from_info(info) {
-        return metrics::resolve_mcp_client(&c);
+    let mut client = metrics::resolve_mcp_client("");
+    if client == "other" {
+        client = metrics::normalize_client(&info.name);
+        if client == "other" {
+            if let Some(title) = info.title.as_deref() {
+                client = metrics::normalize_client(title);
+            }
+        }
     }
-    let by_env = metrics::resolve_mcp_client("");
-    if by_env != "other" {
-        return by_env;
-    }
-    let by_name = metrics::normalize_client(&info.name);
-    if by_name != "other" {
-        return by_name;
-    }
-    info.title
-        .as_deref()
-        .map(metrics::normalize_client)
-        .unwrap_or_else(|| "other".to_string())
+    (client, "other".to_string())
 }
 
 /// The age in ms at which Antigravity drops a tool call and its output, when it differs from
@@ -752,8 +732,7 @@ impl FastshMcp {
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
         let compact = args.compact.unwrap_or(false);
-        let client = self.client_for(&ctx);
-        let budget_client = self.budget_client_for(&ctx);
+        let (client, budget_client) = self.clients_for(&ctx);
         let cap = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_run_cap_for_cmd(&budget_client, &args.cmd));
@@ -906,8 +885,7 @@ impl FastshMcp {
         }
         let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
-        let client = self.client_for(&ctx);
-        let budget_client = self.budget_client_for(&ctx);
+        let (client, budget_client) = self.clients_for(&ctx);
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap_for_jobs(&budget_client, &jobs));
@@ -966,8 +944,7 @@ impl FastshMcp {
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let client = self.client_for(&ctx);
-        let budget_client = self.budget_client_for(&ctx);
+        let (client, budget_client) = self.clients_for(&ctx);
         let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
@@ -1152,12 +1129,7 @@ impl ServerHandler for FastshMcp {
         request: rmcp::model::InitializeRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, McpError> {
-        let _ = self
-            .client_name
-            .set(resolve_client_info(&request.client_info));
-        let _ = self
-            .budget_client_name
-            .set(resolve_budget_client_info(&request.client_info));
+        self.record_client(&request.client_info);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -1166,7 +1138,9 @@ impl ServerHandler for FastshMcp {
         &self,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::DiscoverResult, McpError> {
-        self.record_client_from_ctx(&context);
+        if let Some(info) = context.client_info() {
+            self.record_client(&info);
+        }
         Ok(rmcp::model::DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             self.get_info(),
@@ -1178,7 +1152,9 @@ impl ServerHandler for FastshMcp {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
-        self.record_client_from_ctx(&context);
+        if let Some(info) = context.client_info() {
+            self.record_client(&info);
+        }
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
@@ -1267,7 +1243,15 @@ fn main() -> anyhow::Result<()> {
         config::init();
     }
     const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // A one-shot run drives a single command. Blocking I/O and worker pools
+    // retain their own concurrency, and explicit Tokio settings still win.
+    if matches!(cli.command, Some(Commands::Run { .. }))
+        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        runtime.worker_threads(1);
+    }
+    let rt = runtime
         .enable_all()
         .thread_stack_size(WORKER_THREAD_STACK_BYTES)
         .build()?;
@@ -2801,11 +2785,11 @@ mod tests {
             serde_json::from_value(v).unwrap()
         };
         let unknown = info(serde_json::json!({"name":"unrecognized-app","version":"1.0"}));
-        assert_eq!(resolve_budget_client_info(&unknown), "other");
+        assert_eq!(resolve_client_info(&unknown).1, "other");
         let codex = info(serde_json::json!({"name":"codex-mcp-client","version":"1.0"}));
-        assert_eq!(resolve_budget_client_info(&codex), "codex");
+        assert_eq!(resolve_client_info(&codex).1, "codex");
         let agy = info(serde_json::json!({"name":"antigravity","version":"2.0"}));
-        assert_eq!(resolve_budget_client_info(&agy), "antigravity");
+        assert_eq!(resolve_client_info(&agy).1, "antigravity");
     }
 
     #[test]

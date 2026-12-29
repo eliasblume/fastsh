@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -67,6 +67,52 @@ impl Drop for WalkPermit {
     fn drop(&mut self) {
         ACTIVE_WALKS.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+// Cached walks can finish before a full set of OS threads has even started.
+// Let the calling worker help, and only initialize state for workers that win a chunk.
+fn visit_cached_chunks<T: Sync, S>(
+    items: &[T],
+    chunk_size: usize,
+    abort: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    visit: impl Fn(&mut S, &T) + Sync,
+    flush: impl Fn(S) + Sync,
+) {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut start = next.fetch_add(chunk_size, Ordering::Relaxed);
+        if start >= items.len() || abort.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut state = init();
+        'chunks: while start < items.len() {
+            let end = (start + chunk_size).min(items.len());
+            for item in &items[start..end] {
+                if abort.load(Ordering::Relaxed) {
+                    break 'chunks;
+                }
+                visit(&mut state, item);
+            }
+            start = next.fetch_add(chunk_size, Ordering::Relaxed);
+        }
+        flush(state);
+    };
+    if items.len() <= chunk_size {
+        run();
+        return;
+    }
+    let permit = WalkPermit::acquire();
+    let workers = permit.threads().min(items.len().div_ceil(chunk_size));
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if next.load(Ordering::Relaxed) >= items.len() || abort.load(Ordering::Relaxed) {
+                break;
+            }
+            scope.spawn(run);
+        }
+        run();
+    });
 }
 
 pub(super) fn is_default_noise_dir(name: &str) -> bool {
@@ -952,74 +998,26 @@ impl WorkspaceWalk {
                 if !entries.is_empty() {
                     let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
                     if let Some(cands) = cand_ids {
-                        if !cands.is_empty() {
-                            if cands.len() <= 32 {
-                                let mut state = init_worker();
-                                for &fid in &cands {
-                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    if let Some(e) = entries.get(fid as usize) {
-                                        visit_one_cached(&mut state, e, &display_prefix, None);
-                                    }
+                        // Keep small trigram candidate sets on the calling thread.
+                        let chunk_size = if cands.len() <= 32 { 32 } else { 8 };
+                        visit_cached_chunks(
+                            &cands,
+                            chunk_size,
+                            &ctx.stats.abort_flag,
+                            init_worker,
+                            |state, &fid| {
+                                if let Some(e) = entries.get(fid as usize) {
+                                    visit_one_cached(state, e, &display_prefix, None);
                                 }
-                                flush_worker(state);
-                            } else {
-                                const STEAL_CHUNK: usize = 8;
-                                let _permit = WalkPermit::acquire();
-                                let workers = _permit.threads().min(cands.len()).max(1);
-                                let next_idx = AtomicUsize::new(0);
-                                let cands_ref = &cands;
-                                std::thread::scope(|s| {
-                                    for _ in 0..workers {
-                                        let init_ref = &init_worker;
-                                        let flush_ref = &flush_worker;
-                                        let next_ref = &next_idx;
-                                        let display_ref = &display_prefix;
-                                        let visit_one_ref = &visit_one_cached;
-                                        s.spawn(move || {
-                                            let mut state = init_ref();
-                                            loop {
-                                                let start = next_ref
-                                                    .fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                                                if start >= cands_ref.len() {
-                                                    break;
-                                                }
-                                                let end =
-                                                    (start + STEAL_CHUNK).min(cands_ref.len());
-                                                for &fid in &cands_ref[start..end] {
-                                                    if ctx
-                                                        .stats
-                                                        .abort_flag
-                                                        .load(Ordering::Relaxed)
-                                                    {
-                                                        break;
-                                                    }
-                                                    if let Some(e) = entries.get(fid as usize) {
-                                                        visit_one_ref(
-                                                            &mut state,
-                                                            e,
-                                                            display_ref,
-                                                            None,
-                                                        );
-                                                    }
-                                                }
-                                                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                                    break;
-                                                }
-                                            }
-                                            flush_ref(state);
-                                        });
-                                    }
-                                });
-                            }
-                        }
+                            },
+                            flush_worker,
+                        );
                     } else if build_warm_index {
                         let warm_watcher_snap = cache.snapshot_watcher_for_root(&tree.root);
                         let warm_start_ns = workspace_cache::now_unix_ns();
                         const STEAL_CHUNK: usize = 16;
                         let _permit = WalkPermit::acquire();
-                        let workers = _permit.threads().min(entries.len()).max(1);
+                        let workers = _permit.threads().min(entries.len().div_ceil(STEAL_CHUNK));
                         let next_idx = AtomicUsize::new(0);
                         let shared_extracts: Mutex<Vec<(usize, FileExtract)>> =
                             Mutex::new(Vec::with_capacity(entries.len()));
@@ -1134,40 +1132,14 @@ impl WorkspaceWalk {
                             }
                         }
                     } else {
-                        const STEAL_CHUNK: usize = 16;
-                        let _permit = WalkPermit::acquire();
-                        let workers = _permit.threads().min(entries.len()).max(1);
-                        let next_idx = AtomicUsize::new(0);
-                        std::thread::scope(|s| {
-                            for _ in 0..workers {
-                                let init_ref = &init_worker;
-                                let flush_ref = &flush_worker;
-                                let next_ref = &next_idx;
-                                let display_ref = &display_prefix;
-                                let visit_one_ref = &visit_one_cached;
-                                s.spawn(move || {
-                                    let mut state = init_ref();
-                                    loop {
-                                        let start =
-                                            next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                                        if start >= entries.len() {
-                                            break;
-                                        }
-                                        let end = (start + STEAL_CHUNK).min(entries.len());
-                                        for e in &entries[start..end] {
-                                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                                break;
-                                            }
-                                            visit_one_ref(&mut state, e, display_ref, None);
-                                        }
-                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                    }
-                                    flush_ref(state);
-                                });
-                            }
-                        });
+                        visit_cached_chunks(
+                            entries,
+                            16,
+                            &ctx.stats.abort_flag,
+                            init_worker,
+                            |state, e| visit_one_cached(state, e, &display_prefix, None),
+                            flush_worker,
+                        );
                     }
                 }
                 if !tree.watcher.matches_root(&cfg.roots[0]) {
@@ -4789,6 +4761,49 @@ fn build_fd_glob(pattern: &str) -> Result<Override, String> {
         .map_err(|e| format!("invalid glob '{pattern}': {e}"))
 }
 
+// A path outside a worker's first N cannot be in the global first N. Compare
+// the printed paths, including operand prefixes, just as the final sort does.
+enum FdMatches {
+    All(Vec<String>),
+    Limited {
+        limit: usize,
+        paths: BinaryHeap<String>,
+    },
+}
+
+impl FdMatches {
+    fn new(limit: Option<usize>) -> Self {
+        match limit {
+            None => Self::All(Vec::new()),
+            Some(limit) => Self::Limited {
+                limit,
+                paths: BinaryHeap::new(),
+            },
+        }
+    }
+
+    fn push(&mut self, path: std::borrow::Cow<'_, str>) {
+        match self {
+            Self::All(paths) => paths.push(path.into_owned()),
+            Self::Limited { limit, paths } if paths.len() < *limit => paths.push(path.into_owned()),
+            Self::Limited { paths, .. } => {
+                if let Some(mut largest) = paths.peek_mut() {
+                    if path.as_ref() < largest.as_str() {
+                        *largest = path.into_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::All(paths) => paths,
+            Self::Limited { paths, .. } => paths.into_vec(),
+        }
+    }
+}
+
 /// Text-only entry point for callers whose signature has no stderr channel (the
 /// direct-dispatch table in `exec.rs`). Root and walk errors still decide the exit code; their
 /// text is appended to the run's footer hint so it is never silently dropped. Callers that
@@ -5014,7 +5029,7 @@ pub(super) fn run_fd_raw_sync(
         false,
         false,
         false,
-        Vec::<String>::new,
+        || FdMatches::new(max_results),
         |local, entry, _bytes| {
             if !types.is_empty() {
                 let matches_t = types.iter().any(|t| match t {
@@ -5053,20 +5068,17 @@ pub(super) fn run_fd_raw_sync(
                 }
             }
             local.push(if absolute_path {
-                entry.abs_path.to_string_lossy().replace('\\', "/")
+                entry.abs_path.to_string_lossy().replace('\\', "/").into()
+            } else if let Some(path) = prefixes.display(entry.abs_path, entry.multi_root_depth) {
+                path.into()
+            } else if add_dot {
+                format!("./{rel}").into()
             } else {
-                prefixes
-                    .display(entry.abs_path, entry.multi_root_depth)
-                    .unwrap_or_else(|| {
-                        if add_dot {
-                            format!("./{rel}")
-                        } else {
-                            rel.to_string()
-                        }
-                    })
+                rel.into()
             });
         },
-        |mut local| {
+        |local| {
+            let mut local = local.into_vec();
             if !local.is_empty() {
                 if let Ok(mut g) = matched.lock() {
                     g.append(&mut local);
@@ -6353,6 +6365,70 @@ mod tests {
         let r_q = run_command("grep -q pat f.txt missing.txt", Some(&cwd), None).await.unwrap();
         assert_eq!(r_q.exit_code, 0, "-q with a match still succeeds: {}", r_q.stderr);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_chunks_visit_every_item_once_and_stop_on_abort() {
+        let abort = AtomicBool::new(false);
+        for size in [0, 1, 32, 33, 257] {
+            let items: Vec<usize> = (0..size).collect();
+            for chunk in [8, 16] {
+                let seen = Mutex::new(Vec::new());
+                visit_cached_chunks(
+                    &items,
+                    chunk,
+                    &abort,
+                    Vec::new,
+                    |local, &item| local.push(item),
+                    |mut local| {
+                        assert!(!local.is_empty());
+                        seen.lock().unwrap().append(&mut local);
+                    },
+                );
+                let mut seen = seen.into_inner().unwrap();
+                seen.sort_unstable();
+                assert_eq!(seen, items);
+            }
+        }
+
+        let visited = AtomicUsize::new(0);
+        visit_cached_chunks(
+            &[0; 8],
+            8,
+            &abort,
+            || 0,
+            |count, _| {
+                *count += 1;
+                abort.store(true, Ordering::Relaxed);
+            },
+            |count| visited.store(count, Ordering::Relaxed),
+        );
+        assert_eq!(visited.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fd_worker_limits_preserve_the_sorted_prefix_and_duplicates() {
+        let paths = ["z", "a", "zZ", "a", "../b", "ß", "b", "a", "a", "./x"];
+        for limit in [None, Some(1), Some(4), Some(usize::MAX)] {
+            let mut merged = Vec::new();
+            for group in paths.chunks(5) {
+                let mut local = FdMatches::new(limit);
+                for &path in group {
+                    local.push(path.into());
+                }
+                let kept = local.into_vec();
+                assert!(kept.len() <= limit.unwrap_or(usize::MAX));
+                merged.extend(kept);
+            }
+            let mut expected = paths.to_vec();
+            expected.sort_unstable();
+            merged.sort_unstable();
+            if let Some(n) = limit {
+                expected.truncate(n);
+                merged.truncate(n);
+            }
+            assert_eq!(merged, expected);
+        }
     }
 
     #[tokio::test]

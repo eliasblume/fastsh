@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -146,20 +147,6 @@ impl MetricEvent {
 pub struct ExternalSummary {
     #[serde(default, rename = "repl", skip_serializing_if = "BTreeMap::is_empty")]
     pub replaceable: BTreeMap<String, u32>,
-}
-
-impl ExternalSummary {
-    fn add_cmd(&mut self, cmd: &str) {
-        for key in replaceable_invocations(cmd) {
-            *self.replaceable.entry(key).or_insert(0) += 1;
-        }
-    }
-
-    fn from_cmd(cmd: &str) -> Self {
-        let mut summary = Self::default();
-        summary.add_cmd(cmd);
-        summary
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1857,7 +1844,7 @@ fn is_known_op_verb(verb: &str) -> bool {
     )
 }
 
-fn clean_verb(raw: &str) -> Option<String> {
+fn clean_verb(raw: &str) -> Option<Cow<'_, str>> {
     let stripped_quotes = raw.trim_matches(['"', '\'', '`', '(', ')', '{', '}']);
     if stripped_quotes.is_empty()
         || stripped_quotes.contains("://")
@@ -1872,6 +1859,12 @@ fn clean_verb(raw: &str) -> Option<String> {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(stripped_quotes);
+    // Ordinary lower-case verb names need neither normalization nor an allocation.
+    if !leaf.is_empty() && leaf.len() <= 20 && leaf.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+    }) {
+        return Some(Cow::Borrowed(if is_known_op_verb(leaf) { leaf } else { "cmd" }));
+    }
     let mut low = leaf.to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".ps1"] {
         if low.ends_with(ext) && low.len() > ext.len() {
@@ -1887,206 +1880,197 @@ fn clean_verb(raw: &str) -> Option<String> {
     if clean.is_empty() || clean.starts_with('-') {
         None
     } else if is_known_op_verb(&clean) {
-        Some(clean)
+        Some(Cow::Owned(clean))
     } else {
-        Some("cmd".to_string())
+        Some(Cow::Borrowed("cmd"))
     }
 }
 
-fn split_unquoted_commands(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut segs = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            cur.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '\\' if i + 1 < chars.len() => {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-            }
-            '\'' => {
-                in_single = true;
-                cur.push(c);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                cur.push(c);
-                i += 1;
-            }
-            '#' if cur.is_empty()
-                || cur
-                    .chars()
-                    .last()
-                    .is_some_and(|p| p.is_whitespace() || matches!(p, '(' | '{')) =>
-            {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '|' | ';' | '\n' => {
-                if !cur.trim().is_empty() {
-                    segs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
+/// Keep quotes and escapes in place. Only slice at ASCII delimiters so even
+/// escaped multibyte characters remain intact. Stop scanning when the caller
+/// has enough verbs (or the first applicable hint).
+fn split_unquoted_commands(mut cmd: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while !cmd.is_empty() {
+            let bytes = cmd.as_bytes();
+            let mut quote = None;
+            let mut i = 0;
+            let mut next = bytes.len();
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' && quote != Some(b'\'') && i + 1 < bytes.len() {
                     i += 2;
-                } else {
-                    i += 1;
+                    continue;
                 }
-            }
-            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
-                if !cur.trim().is_empty() {
-                    segs.push(std::mem::take(&mut cur));
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
                 } else {
-                    cur.clear();
+                    match b {
+                        b'\'' | b'"' => quote = Some(b),
+                        b'#' if i == 0 || cmd[..i].ends_with(|c: char| {
+                            c.is_whitespace() || matches!(c, '(' | '{')
+                        }) => {
+                            if let Some(n) = cmd[i..].find('\n') {
+                                next = i + n + 1;
+                            }
+                            break;
+                        }
+                        b'|' | b';' | b'\n' => {
+                            next = i + 1;
+                            break;
+                        }
+                        b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                            next = i + 2;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
-                i += 2;
-            }
-            _ => {
-                cur.push(c);
                 i += 1;
             }
-        }
-    }
-    if !cur.trim().is_empty() {
-        segs.push(cur);
-    }
-    segs
-}
-
-fn split_unquoted_tokens(seg: &str) -> Vec<String> {
-    let chars: Vec<char> = seg.chars().collect();
-    let mut toks = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
+            let seg = &cmd[..i];
+            cmd = &cmd[next..];
+            if !seg.trim().is_empty() {
+                return Some(seg);
             }
-            i += 1;
-            continue;
         }
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            cur.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '\'' {
-            in_single = true;
-            cur.push(c);
-            i += 1;
-        } else if c == '"' {
-            in_double = true;
-            cur.push(c);
-            i += 1;
-        } else if c.is_whitespace() {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-        } else {
-            cur.push(c);
-            i += 1;
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    toks
-}
-
-/// Compare literal basenames without capturing arguments or expanding shell expressions.
-fn matches_prefix(tokens: &[String], prefix: &[String]) -> bool {
-    if tokens.len() < prefix.len() {
-        return false;
-    }
-    tokens.iter().zip(prefix).enumerate().all(|(i, (token, expected))| {
-        let token = unquote_tok(token);
-        let leaf = token.rsplit(['/', '\\']).next().unwrap_or_default();
-        if token.starts_with('-') {
-            return token.eq_ignore_ascii_case(expected);
-        }
-        if leaf.eq_ignore_ascii_case(expected) {
-            return true;
-        }
-        if i != 0 {
-            return false;
-        }
-        let name = match leaf.rsplit_once('.') {
-            Some((name, ext)) if ["exe", "cmd", "bat", "ps1"].iter().any(|e| ext.eq_ignore_ascii_case(e)) => name,
-            _ => leaf,
-        };
-        name.eq_ignore_ascii_case(expected)
+        None
     })
 }
 
-/// Keep up to four safe verbs. The first configured match wins over launcher
-/// heuristics, even after a long preamble. Never use these labels for execution.
-fn labeled_ops<'a>(cmd: &str, rules: &'a [crate::config::MetricLabel]) -> (Vec<String>, Option<&'a str>) {
-    let mut preferred = None;
+/// Tokens borrow the segment, including the original quotes for prefix rules.
+/// Outside double quotes, backslashes are literal here (e.g. Windows paths).
+fn split_unquoted_tokens(seg: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    seg.split(move |c: char| {
+        if escaped {
+            escaped = false;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                escaped = true;
+            }
+        } else if matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else {
+            return c.is_whitespace();
+        }
+        false
+    })
+    .filter(|s| !s.is_empty())
+}
+
+/// Flags must match literally, even if they contain a path.
+fn prefix_operand(token: &str) -> &str {
+    let token = unquote_tok(token);
+    if token.starts_with('-') {
+        token
+    } else {
+        token.rsplit(['/', '\\']).next().unwrap_or_default()
+    }
+}
+
+/// Normalize the executable once across all configured prefixes. Only the
+/// configured static label escapes this comparison.
+fn matching_label<'a>(tokens: &[&str], rules: &'a [crate::config::MetricLabel]) -> Option<&'a str> {
+    let (program, args) = tokens.split_first()?;
+    let leaf = prefix_operand(program);
+    let stem = leaf.rsplit_once('.').and_then(|(name, ext)| {
+        (!unquote_tok(program).starts_with('-')
+            && ["exe", "cmd", "bat", "ps1"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+            .then_some(name)
+    });
+    rules.iter().find_map(|rule| {
+        let (expected, rest) = rule.prefix.split_first()?;
+        (args.len() >= rest.len()
+            && (leaf.eq_ignore_ascii_case(expected)
+                || stem.is_some_and(|s| s.eq_ignore_ascii_case(expected)))
+            && args.iter().zip(rest).all(|(arg, want)| prefix_operand(arg).eq_ignore_ascii_case(want)))
+            .then_some(rule.label.as_str())
+    })
+}
+
+/// Keep up to four safe verbs. A configured match wins over launcher
+/// heuristics, but diagnostics always use the underlying command.
+struct CommandMetrics<'a> {
+    ops: Vec<String>,
+    label: Option<&'a str>,
+    failed: bool,
+}
+
+fn command_metrics<'a>(
+    cmd: &str,
+    rules: &'a [crate::config::MetricLabel],
+    out: Option<&RunOutput>,
+    ext: &mut Option<ExternalSummary>,
+) -> CommandMetrics<'a> {
+    let mut summary = out
+        .filter(|o| o.used_external)
+        .map(|_| ext.get_or_insert_with(ExternalSummary::default));
+    let failure = out.map_or(Some(true), |o| definite_failure(cmd, o));
+    let mut last_predicate = false;
+    let mut label = None;
     let mut ops = Vec::new();
+    let mut tokens = Vec::new();
     for seg in split_unquoted_commands(cmd) {
-        let tokens = split_unquoted_tokens(&seg);
-        let Some((mut verb, start)) = segment_verb(&tokens) else { continue };
-        if let Some(rule) = rules.iter().find(|r| matches_prefix(&tokens[start..], &r.prefix)) {
-            preferred.get_or_insert(rule.label.as_str());
-            verb.clone_from(&rule.label);
-            if ops.len() == 4 && !ops.contains(&verb) {
-                ops.pop();
+        let need_ops = ops.len() < 4 || (!rules.is_empty() && label.is_none());
+        let parsed = if summary.is_some() || (need_ops && !rules.is_empty()) {
+            parse_segment(seg, &mut tokens)
+        } else {
+            // With no rules or external diagnostics, stop at the executable.
+            segment_verb(split_unquoted_tokens(seg))
+        };
+        let Some((verb, start)) = parsed else { continue };
+        if failure.is_none() {
+            last_predicate = is_predicate(&verb);
+        }
+        if let Some(summary) = &mut summary {
+            if let Some(key) = replacement_key(&verb, start, &tokens) {
+                *summary.replaceable.entry(key).or_default() += 1;
             }
         }
-        if ops.len() < 4 && !ops.contains(&verb) {
-            ops.push(verb);
+        if need_ops {
+            let rule = if rules.is_empty() {
+                None
+            } else {
+                matching_label(&tokens[start..], rules)
+            };
+            let op = if let Some(name) = rule {
+                label.get_or_insert(name);
+                Cow::Borrowed(name)
+            } else {
+                verb
+            };
+            if !ops.iter().any(|s: &String| s == op.as_ref()) {
+                if ops.len() == 4 && rule.is_some() {
+                    ops.pop();
+                }
+                if ops.len() < 4 {
+                    ops.push(op.into_owned());
+                }
+            }
         }
-        if ops.len() == 4 && (rules.is_empty() || preferred.is_some()) {
+        if ops.len() == 4 && (rules.is_empty() || label.is_some())
+            && summary.is_none() && failure.is_some()
+        {
             break;
         }
     }
-    (ops, preferred)
+    CommandMetrics {
+        ops,
+        label,
+        failed: failure.unwrap_or(!last_predicate),
+    }
+}
+
+#[cfg(test)]
+fn labeled_ops<'a>(cmd: &str, rules: &'a [crate::config::MetricLabel]) -> (Vec<String>, Option<&'a str>) {
+    let metrics = command_metrics(cmd, rules, None, &mut None);
+    (metrics.ops, metrics.label)
 }
 
 #[cfg(test)]
@@ -2099,7 +2083,11 @@ pub fn session_start_label(cmd: &str) -> Option<&'static str> {
     if rules.is_empty() {
         return None;
     }
-    labeled_ops(cmd, rules).1
+    let mut tokens = Vec::new();
+    split_unquoted_commands(cmd).find_map(|seg| {
+        let (_, start) = parse_segment(seg, &mut tokens)?;
+        matching_label(&tokens[start..], rules)
+    })
 }
 
 /// Tokens that never name the command of a segment: grouping, negation, env assignments,
@@ -2196,6 +2184,13 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     }
 }
 
+/// Reuse scratch space across segments. Nothing borrowed here leaves the analysis.
+fn parse_segment<'a>(seg: &'a str, tokens: &mut Vec<&'a str>) -> Option<(Cow<'a, str>, usize)> {
+    tokens.clear();
+    tokens.extend(split_unquoted_tokens(seg));
+    segment_verb(tokens.iter().copied())
+}
+
 /// Returns the primary verb of one command segment, or `None` when it holds no command.
 ///
 /// Looks through wrappers (`env VAR=1 cargo test` -> `cargo`, `timeout 60 npm test` -> `npm`,
@@ -2203,29 +2198,19 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
 /// skips leading redirections (`2>&1 cargo test`), compound `for`/`case` headers, and maps
 /// `[` / `[[` to `test`, `.` to `source`, and `:` to `:`. Wrapper flag values are skipped
 /// and never recorded.
-fn segment_primary_verb(seg: &str) -> Option<String> {
-    segment_command(seg).map(|(verb, _)| verb)
-}
-
-/// Like [`segment_primary_verb`], but also returns the raw (still quoted) tokens that follow the
-/// verb. A bare wrapper with no command after it (`env FOO=1`) has no arguments.
-fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
-    let toks = split_unquoted_tokens(seg);
-    let (verb, idx) = segment_verb(&toks)?;
-    Some((verb, toks.into_iter().skip(idx + 1).collect()))
-}
-
-/// Index the original token so explicit metrics rules can match before
-/// unknown executable names are reduced to "cmd". Bare wrappers have no token.
-fn segment_verb(toks: &[String]) -> Option<(String, usize)> {
-    let mut outer_wrapper: Option<String> = None;
-    let mut wrapper: Option<String> = None;
+/// The index identifies the original token for explicit prefix matching.
+/// A bare wrapper returns the end index and cannot match a prefix.
+fn segment_verb<'a>(toks: impl Iterator<Item = &'a str>) -> Option<(Cow<'a, str>, usize)> {
+    let mut outer_wrapper = None;
+    let mut wrapper: Option<Cow<'a, str>> = None;
     let mut wrapper_accepts_flags = false;
     let mut skip_value = false;
     let mut skip_positional = 0u8;
     let mut in_case_header = 0u8; // 2 = expecting subject word, 1 = expecting `in`
 
-    for (idx, tok) in toks.iter().enumerate() {
+    let mut len = 0;
+    for tok in toks {
+        len += 1;
         if skip_value {
             skip_value = false;
             continue;
@@ -2280,15 +2265,14 @@ fn segment_verb(toks: &[String]) -> Option<(String, usize)> {
                 continue;
             }
         }
-        let verb = match tok.as_str() {
-            "[" | "[[" => "test".to_string(),
-            "." => "source".to_string(),
-            ":" => ":".to_string(),
-            "command" | "exec" | "builtin" => tok.clone(),
-            _ => clean_verb(tok).unwrap_or_else(|| "cmd".to_string()),
+        let verb = match tok {
+            "[" | "[[" => Cow::Borrowed("test"),
+            "." => Cow::Borrowed("source"),
+            ":" | "command" | "exec" | "builtin" => Cow::Borrowed(tok),
+            _ => clean_verb(tok).unwrap_or(Cow::Borrowed("cmd")),
         };
         if !is_command_wrapper(&verb) {
-            return Some((verb, idx));
+            return Some((verb, len - 1));
         }
         skip_positional = u8::from(verb == "timeout");
         wrapper_accepts_flags = true;
@@ -2297,7 +2281,7 @@ fn segment_verb(toks: &[String]) -> Option<(String, usize)> {
         }
         wrapper = Some(verb);
     }
-    outer_wrapper.map(|w| (w, toks.len()))
+    outer_wrapper.map(|w| (w, len))
 }
 
 /// Strips one layer of surrounding shell quotes from a raw token.
@@ -2395,7 +2379,7 @@ enum DownloadFlag {
 /// A single plain GET of one fetchable URL whose body is kept: every option is known to
 /// `long_flag` (name without `--`) / `short_flag`, and stdout is not discarded.
 fn is_plain_download(
-    args: &[String],
+    args: &[&str],
     long_flag: impl Fn(&str) -> Option<DownloadFlag>,
     short_flag: impl Fn(char) -> Option<DownloadFlag>,
 ) -> bool {
@@ -2472,7 +2456,7 @@ fn is_plain_download(
 }
 
 /// `curl` that only GETs one public URL with output-shaping flags `fetch` can mirror.
-fn curl_is_plain_get(args: &[String]) -> bool {
+fn curl_is_plain_get(args: &[&str]) -> bool {
     is_plain_download(
         args,
         |name| match name {
@@ -2493,7 +2477,7 @@ fn curl_is_plain_get(args: &[String]) -> bool {
 }
 
 /// `wget` that only downloads one public URL quietly to stdout or a file.
-fn wget_is_plain_get(args: &[String]) -> bool {
+fn wget_is_plain_get(args: &[&str]) -> bool {
     is_plain_download(
         args,
         |name| match name {
@@ -2514,11 +2498,11 @@ fn wget_is_plain_get(args: &[String]) -> bool {
 
 /// Built-in replacing a read-only PowerShell one-liner (`powershell -Command "Get-Content a |
 /// Select-String b"`), or `None` for scripts, encoded commands, mutations or unknown cmdlets.
-fn powershell_replacement(args: &[String]) -> Option<&'static str> {
+fn powershell_replacement(args: &[&str]) -> Option<&'static str> {
     let mut script: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
-        let low = unquote_tok(&args[i]).to_ascii_lowercase();
+        let low = unquote_tok(args[i]).to_ascii_lowercase();
         match low.as_str() {
             "-file" | "-f" | "-encodedcommand" | "-enc" | "-e" | "-ec" => return None,
             "-command" | "-c" => {
@@ -2673,15 +2657,12 @@ fn is_unsupported_powershell_arg(word: &str) -> bool {
 
 /// `python -m json.tool [FILE]` or a `python -c` one-liner that imports `json` and nothing beyond
 /// `json` / `sys`.
-fn python_is_json_only(args: &[String]) -> bool {
-    let toks: Vec<&str> = args.iter().map(String::as_str).map(unquote_tok).collect();
-    for (i, a) in toks.iter().enumerate() {
-        match *a {
-            "-m" => {
-                return toks.get(i + 1).copied() == Some("json.tool")
-                    && json_tool_reads_only(toks.get(i + 2..).unwrap_or_default());
-            }
-            "-c" => return toks.get(i + 1).copied().is_some_and(python_code_is_json_only),
+fn python_is_json_only(args: &[&str]) -> bool {
+    let mut toks = args.iter().copied().map(unquote_tok);
+    while let Some(a) = toks.next() {
+        match a {
+            "-m" => return toks.next() == Some("json.tool") && json_tool_reads_only(toks),
+            "-c" => return toks.next().is_some_and(python_code_is_json_only),
             _ if a.starts_with('-') => {}
             _ => return false,
         }
@@ -2691,7 +2672,7 @@ fn python_is_json_only(args: &[String]) -> bool {
 
 /// `json.tool` options that only shape output, with at most one input file: a second positional
 /// argument is an output file `json.tool` would write.
-fn json_tool_reads_only(args: &[&str]) -> bool {
+fn json_tool_reads_only<'a>(args: impl Iterator<Item = &'a str>) -> bool {
     let mut positional = 0usize;
     let mut skip_value = false;
     for a in args {
@@ -2703,7 +2684,7 @@ fn json_tool_reads_only(args: &[&str]) -> bool {
             skip_value = needs_target;
             continue;
         }
-        match *a {
+        match a {
             "--indent" => skip_value = true,
             "--tab" | "--no-indent" | "--compact" | "--sort-keys" | "--no-ensure-ascii"
             | "--json-lines" => {}
@@ -2755,7 +2736,7 @@ fn python_code_is_json_only(code: &str) -> bool {
 
 /// `where NAME...` -> `which`, `where /R DIR PATTERN...` -> `fd`. Output-shaping (`/T`, `/F`),
 /// `$ENV:pattern` / `path:pattern` searches and wildcards outside `/R` have no built-in match.
-fn where_replacement(args: &[String]) -> Option<&'static str> {
+fn where_replacement(args: &[&str]) -> Option<&'static str> {
     let mut recursive = false;
     let mut expect_dir = false;
     let mut skip_value = false;
@@ -2790,7 +2771,7 @@ fn where_replacement(args: &[String]) -> Option<&'static str> {
 
 /// `findstr` searches `rg` covers; file-list (`/F:`, `/G:`), directory-list (`/D:`) and help forms
 /// do not map. Switches may start with `/` or `-`; `/C:string` carries the search string itself.
-fn findstr_is_plain_search(args: &[String]) -> bool {
+fn findstr_is_plain_search(args: &[&str]) -> bool {
     let mut saw_operand = false;
     for raw in args {
         let low = unquote_tok(raw).to_ascii_lowercase();
@@ -2813,7 +2794,7 @@ fn findstr_is_plain_search(args: &[String]) -> bool {
 /// `"<external verb>:<built-in>"` when an external invocation has a built-in equivalent.
 /// Deliberately conservative: anything that cannot be mirrored exactly (POSTs, headers, scripts,
 /// nested shells) is left alone.
-fn replaceable_builtin(verb: &str, args: &[String]) -> Option<String> {
+fn replaceable_builtin(verb: &str, args: &[&str]) -> Option<String> {
     let builtin = match verb {
         "curl" => curl_is_plain_get(args).then_some("fetch")?,
         "wget" => wget_is_plain_get(args).then_some("fetch")?,
@@ -2828,27 +2809,35 @@ fn replaceable_builtin(verb: &str, args: &[String]) -> Option<String> {
 
 /// `command -v X` / `command -p -V X` only asks whether `X` exists; it never runs it. Every option
 /// between `command` and the first operand (or `--`) is checked.
-fn is_existence_probe(seg: &str) -> bool {
-    let toks = split_unquoted_tokens(seg);
-    toks.iter().enumerate().any(|(i, t)| {
+fn is_existence_probe(toks: &[&str]) -> bool {
+    toks.iter().copied().enumerate().any(|(i, t)| {
         t == "command"
             && toks[i + 1..]
                 .iter()
-                .take_while(|flag| flag.starts_with('-') && flag.as_str() != "--")
+                .copied()
+                .take_while(|flag| flag.starts_with('-') && *flag != "--")
                 .any(|flag| flag.contains(['v', 'V']))
     })
 }
 
-/// Every command segment of `cmd` that has a built-in equivalent, as `"<verb>:<built-in>"` keys.
-pub(crate) fn replaceable_invocations(cmd: &str) -> Vec<String> {
-    split_unquoted_commands(cmd)
-        .iter()
-        .filter(|seg| !is_existence_probe(seg))
-        .filter_map(|seg| {
-            let (verb, args) = segment_command(seg)?;
-            replaceable_builtin(&verb, &args)
-        })
-        .collect()
+fn replacement_key(verb: &str, start: usize, tokens: &[&str]) -> Option<String> {
+    let args = tokens.get(start + 1..)?;
+    let key = replaceable_builtin(verb, args)?;
+    (!is_existence_probe(tokens)).then_some(key)
+}
+
+/// Hints only need the first match, while metrics count every segment.
+fn replacement_keys(cmd: &str) -> impl Iterator<Item = String> + '_ {
+    let mut tokens = Vec::new();
+    split_unquoted_commands(cmd).filter_map(move |seg| {
+        let (verb, start) = parse_segment(seg, &mut tokens)?;
+        replacement_key(&verb, start, &tokens)
+    })
+}
+
+#[cfg(test)]
+fn replaceable_invocations(cmd: &str) -> Vec<String> {
+    replacement_keys(cmd).collect()
 }
 
 /// Footer tip for a replaceable invocation `key` (`"curl:fetch"`), at most once per key every
@@ -2877,7 +2866,7 @@ pub fn attach_replaceable_hint(out: &mut RunOutput, cmd: &str) {
         return;
     }
     // Classify before taking the lock: most external commands (cargo, git, ...) never need it.
-    let Some(key) = replaceable_invocations(cmd).into_iter().next() else {
+    let Some(key) = replacement_keys(cmd).next() else {
         return;
     };
     let Some(tip) = replaceable_tip(key, now_unix_ms(), &mut REPLACEABLE_HINT_LAST.lock()) else {
@@ -2899,15 +2888,26 @@ pub fn attach_replaceable_hints(batch: &mut BatchOutput, jobs: &[BatchJob]) {
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
+    hash_op_sig_parts(project, std::iter::once(cmd))
+}
+
+/// Hash exactly the same bytes as joining trimmed jobs with ';', without
+/// constructing a second copy of the batch.
+fn hash_op_sig_parts<'a>(project: &str, cmds: impl Iterator<Item = &'a str>) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in project
-        .as_bytes()
-        .iter()
-        .chain(std::iter::once(&0u8))
-        .chain(cmd.trim().as_bytes())
-    {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut add = |s: &str| {
+        for b in s.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    add(project);
+    add("\0");
+    for (i, cmd) in cmds.enumerate() {
+        if i != 0 {
+            add(";");
+        }
+        add(cmd.trim());
     }
     format!("{h:016x}")
 }
@@ -2986,39 +2986,30 @@ fn has_unquoted_list_operator(cmd: &str) -> bool {
     false
 }
 
-/// Returns the final pipeline verb ONLY when `cmd` is a single command or single pipeline
-/// (no unquoted `&&`, `||`, `;`, or multi-line command lists).
-fn single_command_verb(cmd: &str) -> Option<String> {
-    if has_unquoted_list_operator(cmd) {
-        return None;
-    }
-    split_unquoted_commands(cmd)
-        .iter()
-        .rev()
-        .find_map(|seg| segment_primary_verb(seg))
+fn is_predicate(verb: &str) -> bool {
+    matches!(verb, "rg" | "grep" | "diff" | "test" | "[")
 }
 
-/// Classifies whether a command result is an actual execution failure.
-///
-/// For unambiguous single POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`),
-/// exit code `1` with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
-pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+/// Only an unambiguous exit 1 with empty stderr needs the final pipeline
+/// verb. Event builders already see that verb during attribution.
+fn definite_failure(cmd: &str, out: &RunOutput) -> Option<bool> {
     if out.timed_out {
-        return true;
+        return Some(true);
     }
-    if out.exit_code == 0 {
-        return false;
+    if out.exit_code == 1 && out.stderr.trim().is_empty() && !has_unquoted_list_operator(cmd) {
+        return None;
     }
-    if out.exit_code == 1
-        && out.stderr.trim().is_empty()
-        && matches!(
-            single_command_verb(cmd).as_deref(),
-            Some("rg" | "grep" | "diff" | "test" | "[")
-        )
-    {
-        return false;
-    }
-    true
+    Some(out.exit_code != 0)
+}
+
+/// For POSIX searches, comparisons and predicates, exit 1 can be a normal miss.
+pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+    definite_failure(cmd, out).unwrap_or_else(|| {
+        let last = split_unquoted_commands(cmd)
+            .filter_map(|seg| segment_verb(split_unquoted_tokens(seg)))
+            .last();
+        !last.is_some_and(|(verb, _)| is_predicate(&verb))
+    })
 }
 
 pub fn build_run_event(
@@ -3030,7 +3021,9 @@ pub fn build_run_event(
     formatted: &FormattedOutput,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let (ops, label) = labeled_ops(cmd, &crate::config::get().metric_labels);
+    let mut ext = None;
+    let CommandMetrics { ops, label, failed } =
+        command_metrics(cmd, &crate::config::get().metric_labels, Some(out), &mut ext);
     let op_sig = hash_op_sig(&project, cmd);
     let web_raw_b = out.web_raw_bytes as u64;
     let sent_b = formatted.sent_bytes as u64;
@@ -3048,7 +3041,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(is_command_failure(cmd, out)),
+        failed: u32::from(failed),
         timed_out: u32::from(out.timed_out),
         cancelled: false,
         reaped: out.reaped_helpers as u32,
@@ -3063,7 +3056,7 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
-        ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
+        ext,
     }
 }
 
@@ -3098,58 +3091,51 @@ pub fn build_batch_event(
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
-        let (job_ops, label) = labeled_ops(&job.cmd, rules);
+        let CommandMetrics { ops: job_ops, label, failed: is_fail } =
+            command_metrics(&job.cmd, rules, res.as_ref().ok(), &mut ext);
         if let Some(name) = label {
             if preferred_ops.len() < 4 && !preferred_ops.contains(&name) {
                 preferred_ops.push(name);
             }
         }
-        for op in &job_ops {
-            if ops.len() < 4 && !ops.contains(op) {
-                ops.push(op.clone());
+        if is_fail {
+            failed += 1;
+            if first_fail_sig_src.is_none() {
+                let jp = sanitize_project(job.cwd.as_deref().or(default_cwd));
+                first_fail_sig_src = Some((jp, job.cmd.as_str()));
             }
         }
-        match res {
-            Ok(o) => {
-                if o.used_external {
-                    external += 1;
-                    ext.get_or_insert_with(ExternalSummary::default).add_cmd(&job.cmd);
-                } else {
-                    builtin += 1;
-                }
-                let is_fail = is_command_failure(&job.cmd, o);
-                if is_fail {
-                    failed += 1;
-                    if first_fail_sig_src.is_none() {
-                        let jp = sanitize_project(job.cwd.as_deref().or(default_cwd));
-                        first_fail_sig_src = Some((jp, job.cmd.as_str()));
-                    }
-                }
-                if o.timed_out {
-                    timed_out += 1;
-                }
-                reaped += o.reaped_helpers as u32;
-                let j_web_hits = o.web_hits.max(usize::from(o.web_tag.is_some())) as u32;
-                web_hits += j_web_hits;
-                web_cached += o.web_cached_hits as u32;
-                let j_web_raw = o.web_raw_bytes as u64;
-                web_raw_b += j_web_raw;
-                let j_out_len = (o.stdout.len() + o.stderr.len()) as u64;
-                per_job_raw_sum += j_out_len.max(j_web_raw);
-                let j_ms = o.elapsed_ms as u64;
-                if j_ms >= slowest_ms {
-                    slowest_ms = j_ms;
-                    slowest_op = label.map(str::to_owned)
-                        .or_else(|| select_primary_op(&job_ops, o.used_external))
-                        .or(slowest_op);
-                }
+        if let Ok(o) = res {
+            if o.used_external {
+                external += 1;
+            } else {
+                builtin += 1;
             }
-            Err(_) => {
-                failed += 1;
-                if first_fail_sig_src.is_none() {
-                    let jp = sanitize_project(job.cwd.as_deref().or(default_cwd));
-                    first_fail_sig_src = Some((jp, job.cmd.as_str()));
-                }
+            if o.timed_out {
+                timed_out += 1;
+            }
+            reaped += o.reaped_helpers as u32;
+            let j_web_hits = o.web_hits.max(usize::from(o.web_tag.is_some())) as u32;
+            web_hits += j_web_hits;
+            web_cached += o.web_cached_hits as u32;
+            let j_web_raw = o.web_raw_bytes as u64;
+            web_raw_b += j_web_raw;
+            let j_out_len = (o.stdout.len() + o.stderr.len()) as u64;
+            per_job_raw_sum += j_out_len.max(j_web_raw);
+            let j_ms = o.elapsed_ms as u64;
+            if j_ms >= slowest_ms {
+                slowest_ms = j_ms;
+                slowest_op = label.map(str::to_owned)
+                    .or_else(|| select_primary_op(&job_ops, o.used_external))
+                    .or(slowest_op);
+            }
+        }
+        for op in job_ops {
+            if ops.len() == 4 {
+                break;
+            }
+            if !ops.contains(&op) {
+                ops.push(op);
             }
         }
     }
@@ -3165,10 +3151,7 @@ pub fn build_batch_event(
 
     let op_sig = match first_fail_sig_src {
         Some((ref fp, cmd)) => hash_op_sig(fp, cmd),
-        None => {
-            let joined: String = jobs.iter().map(|j| j.cmd.trim()).collect::<Vec<_>>().join(";");
-            hash_op_sig(&project, &joined)
-        }
+        None => hash_op_sig_parts(&project, jobs.iter().map(|j| j.cmd.as_str())),
     };
 
     let sent_b = formatted.sent_bytes as u64;
@@ -5219,6 +5202,66 @@ mod tests {
             "pnpm run spec-tool", "spec-tool-other", "cat ./spec-tool", "env MODE=test",
         ] {
             assert_eq!(labeled_ops(cmd, &rules).1, None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn metric_labels_do_not_mask_pipeline_misses_or_late_replacements() {
+        let rules = [
+            crate::config::MetricLabel {
+                prefix: vec!["curl".into(), "-s".into()],
+                label: "download".into(),
+            },
+            crate::config::MetricLabel {
+                prefix: vec!["rg".into()],
+                label: "search".into(),
+            },
+        ];
+        let out = mk_run_out("", true, 1, 0, 0);
+        let mut ext = None;
+        let metrics = command_metrics(
+            "git status | cat | head | tail | env MODE=x curl -s https://example.com/a \
+             | command -v where tool | where tool | rg absent",
+            &rules,
+            Some(&out),
+            &mut ext,
+        );
+        assert_eq!(metrics.ops, ["git", "cat", "head", "download"]);
+        assert_eq!(metrics.label, Some("download"));
+        assert!(!metrics.failed);
+        let counts = ext.unwrap().replaceable;
+        assert_eq!(counts.get("curl:fetch"), Some(&1));
+        assert_eq!(counts.get("where:which"), Some(&1));
+
+        for (cmd, failed) in [("rg absent", false), ("false && rg absent", true)] {
+            let metrics = command_metrics(cmd, &rules, Some(&out), &mut None);
+            assert_eq!(metrics.label, Some("search"));
+            assert_eq!(metrics.failed, failed);
+        }
+    }
+
+    #[test]
+    fn metric_segments_preserve_unicode_escapes_and_comment_boundaries() {
+        let cmd = "echo λ\\;x#part || cat 'a|b'\u{2003}# skip ; git\nrg \"a\\\";b\" && pwd";
+        assert_eq!(
+            split_unquoted_commands(cmd).collect::<Vec<_>>(),
+            ["echo λ\\;x#part ", " cat 'a|b'\u{2003}", "rg \"a\\\";b\" ", " pwd"]
+        );
+        assert_eq!(extract_primary_ops(cmd), ["echo", "cat", "rg", "pwd"]);
+    }
+
+    #[test]
+    fn streamed_batch_signature_matches_joined_trimmed_commands() {
+        for cmds in [
+            vec![],
+            vec!["  echo λ\t"],
+            vec![" ", "  env A=1 rg x  ", "git status; pwd\n", ""],
+        ] {
+            let joined = cmds.iter().map(|s| s.trim()).collect::<Vec<_>>().join(";");
+            assert_eq!(
+                hash_op_sig_parts("project", cmds.into_iter()),
+                hash_op_sig("project", &joined)
+            );
         }
     }
 
