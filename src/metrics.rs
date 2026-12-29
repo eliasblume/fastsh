@@ -1994,6 +1994,52 @@ fn matching_label<'a>(tokens: &[&str], rules: &'a [crate::config::MetricLabel]) 
     })
 }
 
+/// Package managers often print the script they launch. Only a configured
+/// label can leave this function, never script text, paths or arguments.
+fn command_label<'a>(
+    verb: &str,
+    tokens: &[&str],
+    rules: &'a [crate::config::MetricLabel],
+    output: &[&str],
+) -> Option<&'a str> {
+    let visible = matching_label(tokens, rules);
+    if !matches!(verb, "pnpm" | "npm" | "yarn" | "bun") {
+        return visible;
+    }
+    let mut args = tokens.get(1..).unwrap_or_default();
+    while let Some(flag) = args.first() {
+        let skip = match *flag {
+            "--filter" | "-F" | "--dir" | "-C" => 2,
+            "-s" | "--silent" | "-r" | "--recursive" | "-w" | "--workspace-root" => 1,
+            _ => break,
+        };
+        args = args.get(skip..).unwrap_or_default();
+    }
+    if let ["exec", command @ ..] = args {
+        return visible.or_else(|| matching_label(command, rules));
+    }
+    // "$ command" or a package header followed by "> command". Only inspect
+    // the initial banner, never search arbitrary log lines for tool names.
+    for stream in output {
+        let end = crate::output::floor_char_boundary(stream, stream.len().min(4096));
+        let head = crate::output::strip_ansi_cow(&stream[..end]);
+        let mut header = false;
+        for line in head.lines().take(12).map(str::trim) {
+            let cmd = line.strip_prefix("$ ").or_else(|| {
+                if header { line.strip_prefix("> ") } else { None }
+            });
+            if let Some(cmd) = cmd {
+                let mut words = Vec::new();
+                let Some(first) = split_unquoted_commands(cmd).next() else { break };
+                let Some((_, start)) = parse_segment(first, &mut words) else { break };
+                return matching_label(&words[start..], rules).or(visible);
+            }
+            header = line.starts_with("> ") && line.contains('@');
+        }
+    }
+    visible
+}
+
 /// Keep up to four safe verbs. A configured match wins over launcher
 /// heuristics, but diagnostics always use the underlying command.
 struct CommandMetrics<'a> {
@@ -2037,7 +2083,8 @@ fn command_metrics<'a>(
             let rule = if rules.is_empty() {
                 None
             } else {
-                matching_label(&tokens[start..], rules)
+                let streams = out.map(|o| [o.stderr.as_str(), o.stdout.as_str()]);
+                command_label(&verb, &tokens[start..], rules, streams.as_ref().map_or(&[], |s| s.as_slice()))
             };
             let op = if let Some(name) = rule {
                 label.get_or_insert(name);
@@ -2078,15 +2125,15 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
     labeled_ops(cmd, &[]).0
 }
 
-pub fn session_start_label(cmd: &str) -> Option<&'static str> {
+pub fn session_start_label(cmd: &str, output: &str) -> Option<&'static str> {
     let rules = &crate::config::get().metric_labels;
     if rules.is_empty() {
         return None;
     }
     let mut tokens = Vec::new();
     split_unquoted_commands(cmd).find_map(|seg| {
-        let (_, start) = parse_segment(seg, &mut tokens)?;
-        matching_label(&tokens[start..], rules)
+        let (verb, start) = parse_segment(seg, &mut tokens)?;
+        command_label(&verb, &tokens[start..], rules, &[output])
     })
 }
 
@@ -5209,6 +5256,37 @@ mod tests {
         ] {
             assert_eq!(labeled_ops(cmd, &rules).1, None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn package_launchers_use_only_visible_commands_and_static_labels() {
+        let rules = [
+            crate::config::MetricLabel { prefix: vec!["pnpm".into(), "lint".into()], label: "lint".into() },
+            crate::config::MetricLabel { prefix: vec!["pnpm".into(), "build".into()], label: "build".into() },
+            crate::config::MetricLabel { prefix: vec!["oxlint".into()], label: "oxlint".into() },
+            crate::config::MetricLabel { prefix: vec!["eslint".into()], label: "eslint".into() },
+        ];
+        for (cmd, stdout, stderr, expected) in [
+            ("pnpm exec oxlint .", "", "", "oxlint"),
+            ("pnpm --filter app exec oxlint", "", "", "oxlint"),
+            ("pnpm lint", "", "$ oxlint --config private.mjs", "oxlint"),
+            ("pnpm run lint", "> example@1.2.3 lint\n> eslint .", "", "eslint"),
+            ("pnpm lint", "", "$ node wrapper.js", "lint"),
+            ("pnpm build", "", "$ echo oxlint", "build"),
+            ("pnpm lint", "", "error mentioning oxlint", "lint"),
+            ("pnpm lint", "", "$ never-emit-this --password hidden", "lint"),
+            ("npm run lint", "> example@1.2.3 lint\n> eslint .", "", "eslint"),
+            ("bun run lint", "", "$ oxlint .", "oxlint"),
+        ] {
+            let mut out = mk_run_out(stdout, true, 0, 0, 0);
+            out.stdout = stdout.to_owned();
+            out.stderr = stderr.to_owned();
+            let result = command_metrics(cmd, &rules, Some(&out), &mut None);
+            assert_eq!(result.label, Some(expected), "{cmd} {stderr}");
+            assert_eq!(result.ops, [expected]);
+        }
+        assert_eq!(labeled_ops("pnpm add oxlint", &rules).1, None);
+        assert_eq!(labeled_ops("pnpm test", &rules).0, ["pnpm"]);
     }
 
     #[test]

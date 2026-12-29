@@ -230,13 +230,17 @@ The CLI and MCP server read `%LOCALAPPDATA%\fastsh\config.json` once at startup.
   "metric_labels": [
     { "prefix": ["spec-tool"], "label": "suite" },
     { "prefix": ["node", "check.cjs"], "label": "suite" },
-    { "prefix": ["pnpm", "exec", "spec-tool"], "label": "suite" }
+    { "prefix": ["pnpm", "exec", "spec-tool"], "label": "suite" },
+    { "prefix": ["pnpm", "lint"], "label": "lint" },
+    { "prefix": ["oxlint"], "label": "oxlint" },
+    { "prefix": ["oxfmt"], "label": "oxfmt" }
   ]
 }
 ```
 
 - `show_timings` controls human-readable run, batch and session timings. Exit codes, timeouts, hints, session status and truncation notices remain visible. JSON output, diagnostics and metrics keep their durations.
-- A prefix matches consecutive tokens from the command name after recognized shell wrappers and assignments. Use basenames, with no directory separators. Matching ignores ASCII case, surrounding quotes and common Windows launcher extensions on the executable. The longest prefix wins, then file order. A rule for `node check.cjs` also matches `node ./tools/check.cjs --fast`. Commands inside package scripts are invisible to the shell.
+- A prefix matches consecutive tokens from the command name after recognized shell wrappers and assignments. Use basenames, with no directory separators. Matching ignores ASCII case, surrounding quotes and common Windows launcher extensions on the executable. The longest prefix wins, then file order. A rule for `node check.cjs` also matches `node ./tools/check.cjs --fast`.
+- With labels configured, package managers (pnpm, npm, Yarn and Bun) can use the same rules for `exec` and the command printed at script startup. In this example, `pnpm lint` gets the `oxlint` label when pnpm prints `$ oxlint .`. If output is missing or a wrapper hides the tool, it keeps `lint`. Detection checks only the start of the output available at call time. It never opens project files or records the script text.
 - Use a non-sensitive label of 1–20 characters matching `[a-z][a-z0-9._-]*`. Rules add only fixed names to the existing local metrics. They never copy command arguments into labels. Use `FASTSH_NO_METRICS=1` to turn recording off.
 - Metrics describe each call. The first matching command in a chain supplies its label. Batches retain up to four operations and attribute the slowest job separately. A session start records the launch, including any initial wait. Later reads keep their own operation name.
 
