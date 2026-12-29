@@ -1106,7 +1106,19 @@ fn resolve_on_path(
         prefix_dirs.push((cwd.to_path_buf(), dir_mtime_ns(cwd)));
         found = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts);
     }
-    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
+    let mut resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
+    // Multi-call binaries can dispatch on the exact spelling of argv[0].
+    // On a cache miss, an uppercase request can otherwise turn cat.exe into
+    // CAT.exe for every later lookup. Keep the PATH entry and any shim name.
+    if raw != cmd_key {
+        if let Ok(actual) = std::fs::canonicalize(&resolved) {
+            if let (Some(name), Some(stored)) = (resolved.file_name(), actual.file_name()) {
+                if name.eq_ignore_ascii_case(stored) {
+                    resolved.set_file_name(stored);
+                }
+            }
+        }
+    }
 
     // A program added in the same clock tick as the last change of its directory leaves the
     // directory's time as it was, so an answer from a directory changed just now is not kept.
@@ -4970,6 +4982,8 @@ mod tests {
 
         // Flip per-command PATHEXT to .EXE;.CMD -> must resolve dual.exe instead of dual.cmd
         env.insert(OsString::from("PATHEXT"), OsString::from(".EXE;.CMD"));
+        let upper = resolve_executable(OsStr::new("DUAL"), &base, &env).unwrap();
+        assert_eq!(upper.file_name().unwrap(), "dual.exe");
         let dual_exe = resolve_executable(OsStr::new("dual"), &base, &env).unwrap();
         assert_eq!(dual_exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "dual.exe");
 
