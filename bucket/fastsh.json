@@ -1,12 +1,12 @@
 {
-  "version": "2.0.5",
+  "version": "2.0.6",
   "description": "Windows shell and MCP server with configurable output and metrics.",
   "homepage": "https://github.com/eliasblume/fastsh",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/eliasblume/fastsh/releases/download/v2.0.5/fastsh-windows-x86_64.exe",
-      "hash": "5e4c9aa507a80a290e68f80639041eae7dc3b956570e7f857c5a4c6d5f83265d",
+      "url": "https://github.com/eliasblume/fastsh/releases/download/v2.0.6/fastsh-windows-x86_64.exe",
+      "hash": "19f5cc720300ae5566fa31c281b8afe1ac5a5cf6111a3c8e4650aec9c00a0141",
       "bin": [
         [
           "fastsh-windows-x86_64.exe",
@@ -21,8 +21,8 @@
       ]
     },
     "arm64": {
-      "url": "https://github.com/eliasblume/fastsh/releases/download/v2.0.5/fastsh-windows-arm64.exe",
-      "hash": "ec71d03619aac047ccb4990dee8c55120fb8662639d994f75785e0fe81893141",
+      "url": "https://github.com/eliasblume/fastsh/releases/download/v2.0.6/fastsh-windows-arm64.exe",
+      "hash": "bcf55ed58eb330f9a8f4dfdefba79fb1e1b50d261b8bfdaedfb14bdfc7e154db",
       "bin": [
         [
           "fastsh-windows-arm64.exe",
