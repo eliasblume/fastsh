@@ -5,6 +5,20 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Build only (dry-run), publish the current version, or bump and publish
+        type: choice
+        default: dry-run
+        required: true
+        options: [dry-run, current, patch, minor, major]
+
+concurrency:
+  group: fastsh-release
+  cancel-in-progress: false
+
+env:
+  BUMP: ${{ inputs.bump || 'current' }}
 
 permissions:
   contents: read
@@ -31,6 +45,12 @@ jobs:
             asset: fastsh-windows-arm64.exe
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare the version under test
+        shell: pwsh
+        run: python scripts/scoop_release.py $env:BUMP
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -105,14 +125,14 @@ jobs:
             dist/THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt
           if-no-files-found: error
 
-  release:
-    name: Publish GitHub Release
+  package:
+    name: Verify the Scoop manifest and both release assets
     needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -134,27 +154,77 @@ jobs:
           } > dist/THIRD_PARTY_LICENSES.txt
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Build Scoop bucket and release bundle
+        run: python3 scripts/scoop_release.py "$BUMP" --manifest
+
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            dist/fastsh-windows-x86_64.exe
-            dist/fastsh-windows-arm64.exe
+          name: release-bundle
+          if-no-files-found: error
+          path: |
+            Cargo.toml
+            Cargo.lock
+            bucket/fastsh.json
+            dist/*.exe
             dist/SHA256SUMS.txt
             dist/THIRD_PARTY_LICENSES.txt
-          generate_release_notes: true
-          body: |
-            ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
+  release:
+    name: Publish the release and update Scoop
+    needs: package
+    if: >-
+      github.repository == 'eliasblume/fastsh' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.bump != 'dry-run'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
-            ```powershell
-            # 1. Verify SHA-256 against SHA256SUMS.txt (replace x86_64 with arm64 on Snapdragon/ARM64)
-            Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
+      - name: Require the tested main revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")" || {
+            echo "::error::This release must target the current main commit."
+            exit 1
+          }
 
-            # 2. Preview detected AI agents without editing anything
-            .\fastsh-windows-x86_64.exe install --dry-run
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
 
-            # 3. Install to %LOCALAPPDATA%\fastsh\fastsh.exe and wire MCP configs (.fastsh.bak backups)
-            .\fastsh-windows-x86_64.exe install --with-rules
-            ```
+      - name: Publish verified Windows assets, then update the bucket
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          version=$(python3 scripts/scoop_release.py current --manifest)
+          tag="v$version"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          else
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              echo "::error::Tag $tag already exists. Choose a new version."
+              exit 1
+            fi
+            git add -- Cargo.toml Cargo.lock
+            if ! git diff --cached --quiet; then
+              git commit -m "Release $tag"
+            fi
+            git tag "$tag"
+            git push --atomic origin HEAD:main "refs/tags/$tag"
+          fi
+          gh release create "$tag" --verify-tag --draft --title "fastsh $tag" --generate-notes \
+            dist/fastsh-windows-x86_64.exe dist/fastsh-windows-arm64.exe \
+            dist/SHA256SUMS.txt dist/THIRD_PARTY_LICENSES.txt bucket/fastsh.json
+          gh release edit "$tag" --draft=false --latest
+          git add -- bucket/fastsh.json
+          git commit -m "Update Scoop manifest for $tag"
+          git push origin HEAD:main

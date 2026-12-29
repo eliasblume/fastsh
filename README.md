@@ -1,5 +1,7 @@
 # fastsh
 
+This fork publishes Windows x64 and ARM64 builds in its [own Scoop bucket](docs/SCOOP.md). For the fork, install and update through Scoop. The standalone installer and self-updater below refer to upstream.
+
 **Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
 
 ---
