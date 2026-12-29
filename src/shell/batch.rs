@@ -195,7 +195,7 @@ fn validate_batch_dag(jobs: &[BatchJob]) -> Result<(), String> {
     for (i, job) in jobs.iter().enumerate() {
         if let Some(ref id) = job.id {
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err(format!("invalid job id '{id}' (must match [A-Za-z0-9_]+)"));
+                return Err(format!("invalid job id '{id}' (must match [A-Za-z0-9_]+). Use underscores or omit id for independent jobs. No jobs started."));
             }
             if !id_lower.insert(id.to_ascii_lowercase()) {
                 return Err(format!(

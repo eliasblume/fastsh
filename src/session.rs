@@ -139,6 +139,7 @@ struct SessionOutputState {
     base_offset: u64,
     /// The session is over: every process it owns is gone and its output is complete.
     exited: bool,
+    exit_reported: bool,
     exit_code: Option<i32>,
     /// Exit code of the main process, known while helpers or output may still remain.
     main_exit: Option<i32>,
@@ -672,9 +673,27 @@ impl RunningOutput {
 
 type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
 
+#[derive(Default)]
+struct RetainedResults {
+    results: VecDeque<SessionSnapshotRow>,
+    expired: VecDeque<String>,
+}
+
+impl RetainedResults {
+    fn missing(&self, id: &str) -> String {
+        if self.expired.iter().any(|key| key == id) {
+            format!("session '{id}' finished and its unread result expired at capacity")
+        } else {
+            unknown_session(id)
+        }
+    }
+}
+
 /// Manages long-running background sessions separately from one-shot `run` / `run_batch`.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
+    // Keep only output state, never process handles. Always lock sessions first.
+    retained: Mutex<RetainedResults>,
     next_id: AtomicU64,
     max_sessions: usize,
     /// Bounded cache of compiled `wait_for` regexes (never `port:` specs).
@@ -894,9 +913,15 @@ fn is_loopback_port_listening(port: u16, probe_timeout: Duration) -> bool {
         || TcpStream::connect_timeout(&addr_v6, probe_timeout).is_ok()
 }
 
+// Admission and output each get their normal wait budget, within one host call.
+fn session_deadline(start: Instant, ms: u64, host: Option<Instant>) -> Instant {
+    let end = start + Duration::from_millis(ms);
+    host.map_or(end, |limit| end.min(limit))
+}
+
 fn unknown_session(id: &str) -> String {
     format!(
-        "unknown session '{id}'. Sessions do not survive a fastsh server restart. \
+        "unknown session '{id}'. Finished results can expire at capacity. Sessions do not survive a fastsh server restart. \
          Use session(action: \"list\") to check current IDs or start a new session."
     )
 }
@@ -905,6 +930,7 @@ impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            retained: Mutex::default(),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
             wait_for_cache: Mutex::new(HashMap::new()),
@@ -923,6 +949,7 @@ impl SessionManager {
     pub(crate) fn with_max_sessions(max_sessions: usize) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            retained: Mutex::default(),
             next_id: AtomicU64::new(1),
             max_sessions: max_sessions.max(1),
             wait_for_cache: Mutex::new(HashMap::new()),
@@ -953,49 +980,43 @@ impl SessionManager {
         Ok(WaitForSpec::Regex(matcher))
     }
 
-    fn reap_exited_locked(guard: &mut HashMap<String, Session>) -> Vec<Session> {
-        let exited_ids: Vec<String> = guard
-            .iter()
-            .filter_map(|(id, sess)| {
-                let (lock, _) = &*sess.shared;
-                let st = lock_unpoisoned(lock);
-                if st.exited {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut reaped = Vec::with_capacity(exited_ids.len());
-        for id in exited_ids {
-            if let Some(sess) = guard.remove(&id) {
-                reaped.push(sess);
-            }
+    /// Free just one slot. Prefer a result already delivered to its caller.
+    /// Keep a bounded FIFO of unread results independently of the live session limit.
+    fn reclaim_slot(&self, sessions: &mut HashMap<String, Session>) -> Option<Session> {
+        if sessions.len() < self.max_sessions {
+            return None;
         }
-        reaped
+        let (unread, _, id) = sessions.iter().filter_map(|(id, session)| {
+            let state = lock_unpoisoned(&session.shared.0);
+            let sequence = id.strip_prefix('s')?.parse::<u64>().ok()?;
+            state.exited.then(|| (!state.exit_reported, sequence, id.clone()))
+        }).min()?;
+        let session = sessions.remove(&id)?;
+        if unread {
+            let mut retained = lock_unpoisoned(&self.retained);
+            retained.results.retain(|(_, _, shared)| !lock_unpoisoned(&shared.0).exit_reported);
+            if retained.results.len() >= self.max_sessions {
+                if let Some((old, _, _)) = retained.results.pop_front() {
+                    if retained.expired.len() >= self.max_sessions {
+                        retained.expired.pop_front();
+                    }
+                    retained.expired.push_back(old);
+                }
+            }
+            retained.results.push_back((id, session.pid, session.shared.clone()));
+        }
+        Some(session)
     }
 
     fn ensure_capacity_before_spawn(&self) -> Result<(), String> {
-        let reaped = {
-            let mut guard = lock_unpoisoned(&self.sessions);
-            if guard.len() < self.max_sessions {
-                return Ok(());
-            }
-            let reaped = Self::reap_exited_locked(&mut guard);
-            if guard.len() >= self.max_sessions {
-                drop(guard);
-                for sess in reaped {
-                    shutdown_session(sess, CloseReason::Reaped);
-                }
-                return Err(format!(
-                    "maximum active sessions ({}) reached; kill or wait for an existing session first",
-                    self.max_sessions
-                ));
-            }
-            reaped
-        };
-        for sess in reaped {
-            shutdown_session(sess, CloseReason::Reaped);
+        let sessions = lock_unpoisoned(&self.sessions);
+        if sessions.len() >= self.max_sessions
+            && sessions.values().all(|s| !lock_unpoisoned(&s.shared.0).exited)
+        {
+            return Err(format!(
+                "maximum active sessions ({}) reached; kill or wait for an existing session first",
+                self.max_sessions
+            ));
         }
         Ok(())
     }
@@ -1026,11 +1047,16 @@ impl SessionManager {
             }),
         };
         let mut sessions = lock_unpoisoned(&self.sessions);
+        let reaped = self.reclaim_slot(&mut sessions);
         if sessions.len() >= self.max_sessions {
             return None;
         }
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         sessions.insert(id.clone(), session);
+        drop(sessions);
+        if let Some(old) = reaped {
+            shutdown_session(old, CloseReason::Reaped);
+        }
         Some(id)
     }
 
@@ -1085,6 +1111,7 @@ impl SessionManager {
             guard
                 .iter()
                 .map(|(id, s)| (id.clone(), s.pid, s.shared.clone()))
+                .chain(lock_unpoisoned(&self.retained).results.iter().cloned())
                 .collect()
         };
         let mut rows: Vec<(u64, String, u32, String, usize)> = Vec::with_capacity(snap.len());
@@ -1142,7 +1169,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None)
+        self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1155,6 +1182,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
+        host_deadline: Option<Instant>,
     ) -> Result<String, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
@@ -1367,12 +1395,10 @@ impl SessionManager {
         let initial_consumer = reserve_initial_consumer_turn(&shared);
 
         // Register session BEFORE `wait_for` so concurrent list/drop/capacity checks see it.
-        let mut reaped_for_cap = Vec::new();
+        let reaped_for_cap;
         let rejected_session: Option<Session> = {
             let mut guard = lock_unpoisoned(&self.sessions);
-            if guard.len() >= self.max_sessions {
-                reaped_for_cap = Self::reap_exited_locked(&mut guard);
-            }
+            reaped_for_cap = self.reclaim_slot(&mut guard);
             if guard.len() >= self.max_sessions {
                 Some(session)
             } else {
@@ -1380,7 +1406,7 @@ impl SessionManager {
                 None
             }
         };
-        for old_sess in reaped_for_cap {
+        if let Some(old_sess) = reaped_for_cap {
             shutdown_session(old_sess, CloseReason::Reaped);
         }
         if let Some(rejected) = rejected_session {
@@ -1401,11 +1427,11 @@ impl SessionManager {
                 let cap_ms = timeout_ms
                     .unwrap_or(10_000)
                     .clamp(50, MAX_REQUESTED_WAIT_MS);
-                let deadline = wait_t0 + Duration::from_millis(cap_ms);
+                let deadline = session_deadline(wait_t0, cap_ms, host_deadline);
                 wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel)
             } else {
                 let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
-                let deadline = wait_t0 + Duration::from_millis(cap_ms);
+                let deadline = session_deadline(wait_t0, cap_ms, host_deadline);
                 wait_until_output_or_exit_deadline(&shared, deadline, cap_ms > 0, cancel)
             }
         };
@@ -1462,9 +1488,10 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        self.read_opts_cancel_cap(id, wait_ms, wait_for, timeout_ms, cancel, None)
+        self.read_opts_cancel_cap(id, wait_ms, wait_for, timeout_ms, cancel, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn read_opts_cancel_cap(
         &self,
         id: &str,
@@ -1473,6 +1500,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
+        host_deadline: Option<Instant>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
@@ -1481,8 +1509,15 @@ impl SessionManager {
         };
         let shared = {
             let guard = lock_unpoisoned(&self.sessions);
-            let sess = guard.get(id).ok_or_else(|| unknown_session(id))?;
-            sess.shared.clone()
+            if let Some(session) = guard.get(id) {
+                session.shared.clone()
+            } else {
+                let retained = lock_unpoisoned(&self.retained);
+                retained.results.iter()
+                    .find(|(key, _, _)| key == id)
+                    .map(|(_, _, shared)| shared.clone())
+                    .ok_or_else(|| retained.missing(id))?
+            }
         };
         lock_unpoisoned(&shared.0).last_read = Some(Instant::now());
 
@@ -1497,7 +1532,7 @@ impl SessionManager {
                 .unwrap_or(0)
                 .min(MAX_REQUESTED_WAIT_MS)
         };
-        let admission_deadline = t0 + Duration::from_millis(cap_ms);
+        let admission_deadline = session_deadline(t0, cap_ms, host_deadline);
         let consumer = match acquire_consumer_turn(&shared, admission_deadline, cancel) {
             ConsumerAcquire::Acquired(guard) => guard,
             ConsumerAcquire::Cancelled => return Err("session request cancelled".to_string()),
@@ -1517,7 +1552,7 @@ impl SessionManager {
         };
         // Admission and output wait have separate budgets: time spent queued behind another
         // consumer never eats this read's own wait.
-        let wait_deadline = Instant::now() + Duration::from_millis(cap_ms);
+        let wait_deadline = session_deadline(Instant::now(), cap_ms, host_deadline);
         let (outcome, settle_note) = if let Some(spec) = wait_spec.as_ref() {
             let outcome =
                 wait_for_session_condition_deadline(&shared, spec, wait_deadline, None, cancel);
@@ -1594,7 +1629,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        self.write_opts_cancel_cap(id, input, wait_ms, wait_for, timeout_ms, cancel, None)
+        self.write_opts_cancel_cap(id, input, wait_ms, wait_for, timeout_ms, cancel, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1607,6 +1642,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
+        host_deadline: Option<Instant>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
@@ -1664,7 +1700,7 @@ impl SessionManager {
         };
         // Admission (queue turn + stdin contention) is bounded by `t0 + cap_ms`; failing it
         // returns busy WITHOUT sending input.
-        let admission_deadline = t0 + Duration::from_millis(cap_ms);
+        let admission_deadline = session_deadline(t0, cap_ms, host_deadline);
         let _consumer = match acquire_consumer_turn(&shared, admission_deadline, cancel) {
             ConsumerAcquire::Acquired(guard) => guard,
             ConsumerAcquire::Cancelled => return Err("session request cancelled".to_string()),
@@ -1683,7 +1719,7 @@ impl SessionManager {
 
         // The output wait gets its full budget from the moment the input was actually sent, so
         // time spent queued never leaves a just-sent command with ~0ms to answer.
-        let wait_deadline = Instant::now() + Duration::from_millis(cap_ms);
+        let wait_deadline = session_deadline(Instant::now(), cap_ms, host_deadline);
         let outcome = if let Some(spec) = wait_spec.as_ref() {
             wait_for_session_condition_deadline(
                 &shared,
@@ -1734,7 +1770,21 @@ impl SessionManager {
         let t0 = Instant::now();
         let sess = {
             let mut guard = lock_unpoisoned(&self.sessions);
-            guard.remove(id).ok_or_else(|| unknown_session(id))?
+            if let Some(session) = guard.remove(id) {
+                session
+            } else {
+                let mut retained = lock_unpoisoned(&self.retained);
+                let idx = retained.results.iter().position(|(key, _, _)| key == id)
+                    .ok_or_else(|| retained.missing(id))?;
+                let (_, _, shared) = retained.results.remove(idx).unwrap();
+                drop(retained);
+                drop(guard);
+                let mut state = lock_unpoisoned(&shared.0);
+                state.close_reason = CloseReason::Killed;
+                shared.1.notify_all();
+                let footer = format!("[session {id} · exited {} · discarded]", state.exit_code.unwrap_or(1));
+                return Ok(assemble_capped_session_output("", state.drain_string(), &footer, max_output_bytes));
+            }
         };
 
         let pid = sess.pid;
@@ -1948,6 +1998,7 @@ fn finish_wait(
     if is_cancelled(cancel) {
         return WaitOutcome::Cancelled;
     }
+    guard.exit_reported = guard.is_fully_finished();
     WaitOutcome::Done {
         text: guard.drain_string(),
         exited: guard.exited,
@@ -3350,6 +3401,54 @@ mod tests {
             "port wait on exited process took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    fn completed_session(mgr: &SessionManager, text: &str, code: i32) -> String {
+        let output = RunningOutput::new();
+        let id = mgr.adopt(&output, &CancelHandle::new(), ("test".into(), None)).unwrap();
+        let mut state = lock_unpoisoned(&output.0 .0);
+        state.push_bytes_with_cap(text.as_bytes(), MAX_SESSION_BUF_BYTES);
+        state.end_both_streams();
+        state.exited = true;
+        state.exit_code = Some(code);
+        id
+    }
+
+    #[test]
+    fn retained_results_survive_capacity_even_without_stdout() {
+        let mgr = SessionManager::with_max_sessions(2);
+        let empty = completed_session(&mgr, "", 7);
+        let body = completed_session(&mgr, "saved", 0);
+        let third = completed_session(&mgr, "", 1);
+        completed_session(&mgr, "", 2);
+        assert!(mgr.list().unwrap().contains(&empty));
+        assert!(mgr.read_opts(&empty, None, Some("@exit"), Some(500)).unwrap().contains("exited 7"));
+        assert!(mgr.read_opts(&body, None, Some("@exit"), Some(500)).unwrap().contains("saved"));
+        mgr.kill(&third).unwrap();
+    }
+
+    #[test]
+    fn prefer_consumed_results_and_explain_fifo_expiry() {
+        let mgr = SessionManager::with_max_sessions(2);
+        let oldest = completed_session(&mgr, "pending", 1);
+        let consumed = completed_session(&mgr, "read", 0);
+        mgr.read_opts(&consumed, None, Some("@exit"), Some(500)).unwrap();
+        completed_session(&mgr, "", 0);
+        assert!(!mgr.list().unwrap().contains(&consumed));
+        for _ in 0..3 {
+            completed_session(&mgr, "", 1);
+        }
+        assert!(mgr.read_opts(&oldest, None, None, None).unwrap_err().contains("expired at capacity"));
+        assert_eq!(lock_unpoisoned(&mgr.retained).results.len(), 2);
+    }
+
+    #[test]
+    fn host_wait_does_not_restart_after_admission() {
+        let start = Instant::now();
+        let host = start + Duration::from_secs(110);
+        assert_eq!(session_deadline(start, 170_000, Some(host)), host);
+        assert_eq!(session_deadline(start + Duration::from_secs(90), 30_000, Some(host)), host);
+        assert_eq!(session_deadline(start, 100, Some(host)), start + Duration::from_millis(100));
     }
 
     #[test]

@@ -729,6 +729,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slice_diagnostics_show_usable_posix_forms() {
+        for cmd in ["echo ok | slice -n 1", "echo ok | slice -:1-1"] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_ne!(out.exit_code, 0);
+            assert!(out.stderr.contains("sed -n"));
+        }
+    }
+
+    #[tokio::test]
     async fn batch_dag_after_and_fail_fast_work() {
         let jobs = vec![
             BatchJob {

@@ -111,6 +111,24 @@ cargo build --release --locked
 
 ---
 
+## Agent sessions and batch results
+
+When the 32 session slots fill, fastsh frees one finished slot at a time.
+It prefers results that have already been read. Up to 32 additional unread
+results remain available by ID, including exit codes from commands with no
+output. Read results promptly. If that queue fills, the oldest retained
+result expires. A server restart clears all sessions.
+
+Cursor calls return after about 110 seconds. If work continues, read the
+same session ID with `wait_for: "@exit"`. Starting the command again
+can repeat its side effects.
+
+A batch with any failed job sets MCP `isError` and keeps the individual
+results. Check which jobs failed before retrying. Ordinary search misses
+still count as successful tool calls. For independent commands use `cmds`.
+If you need dependencies, use job IDs like `build_1` with ASCII letters,
+digits and underscores.
+
 ## Optional command preferences
 
 Set `"show_timings": false` in `%LOCALAPPDATA%\fastsh\config.json` to hide routine timing footers while keeping failures, hints, session status and local metrics. Use [metric labels](docs/AGENT_SETUP.md#command-preferences) to distinguish tools launched through the same executable. Restart the MCP server to load changes.

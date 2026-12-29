@@ -4931,7 +4931,12 @@ impl ShellCommand for ExternalWinCommand {
 
 fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
-    if raw.contains("Unsupported reserved word") {
+    if raw.lines().any(|line| {
+        line.trim_start().strip_prefix('&')
+            .is_some_and(|rest| rest.trim_start().starts_with(['\'', '"']))
+    }) {
+        format!("shell parse error: {raw}\nHint: omit the PowerShell call operator \x60&\x60. Invoke the quoted executable directly, e.g. 'path to/tool.exe' --help.")
+    } else if raw.contains("Unsupported reserved word") {
         format!(
             "shell parse error: {raw}\nHint: check compound syntax balance (`if`/`then`/`fi`, `for`/`while`/`do`/`done`, `case`/`esac`, functions) or fan out independent commands with `run_batch` (`cmds`)."
         )
@@ -7553,6 +7558,13 @@ fn dispatch_subcommand_top(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn parse_error_recognizes_the_powershell_call_operator() {
+        let err = parser::parse("echo ok; & 'path to/tool.exe' --help").unwrap_err();
+        assert!(format_shell_parse_error(err).contains("PowerShell call operator"));
+        assert!(!format_shell_parse_error("unexpected end").contains("PowerShell"));
+    }
 
     #[test]
     fn capture_readers_keep_repeated_commands_and_streams_separate() {

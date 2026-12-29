@@ -2246,6 +2246,11 @@ pub(crate) fn run_slice_sync(
     cwd: &Path,
     ctx: &ExecCtx,
 ) -> (i32, String, String) {
+    if args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+        arg == "-n" || arg == "-" || arg.starts_with("-:")
+    }) {
+        return (1, String::new(), "slice: use \x60slice file:1-10\x60 for files or pipe into \x60sed -n '1,10p'\x60 for stdin\n".to_string());
+    }
     let parsed = match PosixArgParser::parse("slice", SLICE_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),

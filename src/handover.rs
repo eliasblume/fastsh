@@ -200,7 +200,7 @@ mod tests {
         let (sessions, id) = (sessions.clone(), id.to_string());
         let read = move || {
             sessions
-                .read_opts_cancel_cap(&id, None, Some("@exit"), Some(20_000), None, Some(0))
+                .read_opts_cancel_cap(&id, None, Some("@exit"), Some(20_000), None, Some(0), None)
                 .unwrap()
         };
         let text = tokio::task::spawn_blocking(read).await.unwrap();

@@ -214,7 +214,8 @@ struct RunArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Optional DAG job ID, e.g. build_1 (`$OUT_<id>` / `$FILE_<id>`). No spaces.
+    #[schemars(regex(pattern = "^[A-Za-z0-9_]+$"))]
     id: Option<String>,
     /// POSIX/bash command or multi-line script
     cmd: String,
@@ -278,7 +279,7 @@ struct SessionArgs {
     wait_ms: Option<u64>,
     /// Wait until output matches this regex, `port:<N>` accepts TCP, or `@exit`: the process and its helpers have finished (start, read, write)
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 170000)
+    /// Max milliseconds to wait for `wait_for` (default 10000, max 170000, Cursor 110000)
     timeout_ms: Option<u64>,
     /// Max response bytes (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; 0 disables)
     max_output_bytes: Option<usize>,
@@ -435,13 +436,13 @@ impl FastshMcp {
         .await;
     }
 
-    /// When a call that arrived at `t0` must be answered. Only a client that names itself
-    /// Antigravity, both on the connection and on the request, has a known limit.
+    /// Only apply a host deadline when the client identifies itself.
     fn host_cutoff(&self, request_client: &str, t0: Instant) -> Option<Instant> {
-        let limit = self.host_limit?;
-        let connected = self.budget_client_name.get().map(String::as_str);
-        (request_client == "antigravity" && connected == Some("antigravity"))
-            .then(|| t0 + limit - HOST_LIMIT_RESERVE)
+        match (request_client, self.budget_client_name.get().map(String::as_str)) {
+            ("cursor", _) => Some(t0 + Duration::from_secs(110)),
+            ("antigravity", Some("antigravity")) => Some(t0 + self.host_limit? - HOST_LIMIT_RESERVE),
+            _ => None,
+        }
     }
 
     fn session_cap(&self, budget_client: &str, explicit: Option<usize>) -> usize {
@@ -569,7 +570,7 @@ fn is_host_stop(out: &shell::RunOutput) -> bool {
 
 fn host_stop_notice(elapsed: Duration, detail: &str) -> String {
     format!(
-        "Stopped before the host deadline, after {:.1} s{detail}. Partial output follows. Check side effects before retrying. Start long work with session(action=\"start\", cmd=...), then session(action=\"read\", id=..., wait_for=\"@exit\", timeout_ms=170000).\n",
+        "Stopped before the host deadline, after {:.1} s{detail}. Partial output follows. Check side effects before retrying. Start long work with session(action=\"start\", cmd=...), then session(action=\"read\", id=..., wait_for=\"@exit\", timeout_ms=110000).\n",
         elapsed.as_secs_f64()
     )
 }
@@ -579,7 +580,7 @@ fn still_running_notice(whose: &str, ids: &[&str]) -> String {
     let id = ids[0];
     let minutes = session::UNREAD_LIMIT.as_secs() / 60;
     format!(
-        "NOT FINISHED: {whose}. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows. Wait for the rest with session(action=\"read\", id=\"{id}\", wait_for=\"@exit\", timeout_ms=170000), or end it with action=\"kill\". Unread for {minutes} minutes, it ends.\n"
+        "NOT FINISHED: {whose}. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows. Wait for the rest with session(action=\"read\", id=\"{id}\", wait_for=\"@exit\", timeout_ms=110000), or end it with action=\"kill\". Unread for {minutes} minutes, it ends.\n"
     )
 }
 
@@ -850,7 +851,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Any failed job marks the batch as an error. Check individual results before retrying. Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -923,13 +924,9 @@ impl FastshMcp {
         if ctx.ct.is_cancelled() {
             ev.mark_cancelled();
         }
+        let failed = ev.failed > 0;
         self.metrics_writer.record(ev);
-        let all_failed = !batch_out.results.is_empty()
-            && batch_out.results.iter().zip(jobs.iter()).all(|(r, job)| match r {
-                Ok(o) => metrics::is_command_failure(&job.cmd, o),
-                Err(_) => true,
-            });
-        if all_failed || notice.is_some() {
+        if failed || notice.is_some() {
             Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
         } else {
             Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
@@ -947,6 +944,7 @@ impl FastshMcp {
         let t0 = Instant::now();
         let (client, budget_client) = self.clients_for(&ctx);
         let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
+        let host_deadline = self.host_cutoff(&budget_client, t0);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
         let start_cmd = (action_name == "start").then(|| args.cmd.clone()).flatten();
@@ -996,6 +994,7 @@ impl FastshMcp {
                         args.timeout_ms.or(args.wait_ms),
                         cancel_ref,
                         Some(session_cap),
+                        host_deadline,
                     )
                 }
                 "read" => {
@@ -1010,6 +1009,7 @@ impl FastshMcp {
                         args.timeout_ms,
                         cancel_ref,
                         Some(session_cap),
+                        host_deadline,
                     )
                 }
                 "write" => {
@@ -1029,6 +1029,7 @@ impl FastshMcp {
                         args.timeout_ms,
                         cancel_ref,
                         Some(session_cap),
+                        host_deadline,
                     )
                 }
                 "kill" => {
@@ -1118,7 +1119,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP with native POSIX/Bash scripting (`for`/`if`/`while`/`until`/`case`, functions, heredocs `<<`/`<<'`/`<<-`, `<<<`, arrays, `${X/a/b}`, `diff <(...)`, `set -o pipefail`; no PowerShell cmdlets; built-in `ls` omits `total`). Commands may be multi-line scripts. Start work that may pass 2 minutes with `session`, then `read` with `wait_for=\"@exit\"` and `timeout_ms` up to 170000. Use `run_batch` (`cwd` + `cmds` or `jobs` DAG) for parallel multi-command checks. Built-ins: `rg --counts`, `fd --max-results N`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:1-80` or `slice file#symbol`, `diff`, `fetch`, `@N` read-only spill handles, and `session(wait_for=...)`.",
+            "Fast cached Windows shell MCP with native POSIX/Bash scripting (`for`/`if`/`while`/`until`/`case`, functions, heredocs `<<`/`<<'`/`<<-`, `<<<`, arrays, `${X/a/b}`, `diff <(...)`, `set -o pipefail`; no PowerShell cmdlets; built-in `ls` omits `total`). Commands may be multi-line scripts. Start work that may pass 2 minutes with `session`, then `read` with `wait_for=\"@exit\"` and `timeout_ms` up to 170000 (110000 for Cursor). Use `run_batch` (`cwd` + `cmds` or `jobs` DAG) for parallel multi-command checks. Built-ins: `rg --counts`, `fd --max-results N`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:1-80` or `slice file#symbol`, `diff`, `fetch`, `@N` read-only spill handles, and `session(wait_for=...)`.",
         )
     }
 
@@ -2645,6 +2646,7 @@ mod tests {
         let msgs = [
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"antigravity","version":"2.0"}}}).to_string(),
             serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo retained","rg '[unclosed' a.txt"],"cwd":cwd}}}).to_string(),
             // Ordinary rg miss (exit 1, empty stderr) -> isError must be false
             serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"rg NEVER_MATCHES_XYZ a.txt","cwd":cwd}}}).to_string(),
             // Batch of ordinary misses -> isError must be false
@@ -2663,6 +2665,9 @@ mod tests {
         assert_ne!(r3["result"]["isError"], true, "batch miss should not be isError: {r3}");
         let r4 = resps.iter().find(|r| r["id"] == 4).unwrap();
         assert_eq!(r4["result"]["isError"], true, "rg syntax error must be isError: {r4}");
+        let mixed = resps.iter().find(|r| r["id"] == 6).unwrap();
+        assert_eq!(mixed["result"]["isError"], true);
+        assert!(mixed["result"]["content"][0]["text"].as_str().unwrap().contains("retained"));
         let r5 = resps.iter().find(|r| r["id"] == 5).unwrap();
         let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
         if let Some(rest) = text5.split("full output saved to: ").nth(1) {
@@ -2962,6 +2967,8 @@ mod tests {
         assert_eq!(other.host_cutoff("antigravity", t0), None);
         let _ = other.budget_client_name.set("codex".to_string());
         assert_eq!(other.host_cutoff("antigravity", t0), None);
+        assert_eq!(other.host_cutoff("cursor", t0), Some(t0 + Duration::from_secs(110)));
+        assert_eq!(other.host_cutoff("codex", t0), None);
     }
 
     /// Runs `calls` at the same time on one MCP connection whose calls are cut off `cutoff_ms`
