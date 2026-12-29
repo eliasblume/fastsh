@@ -1,7 +1,10 @@
 //! Optional, per-user preferences. Never load configuration from a command's workspace.
+use crate::shell::fence::{
+    canonicalize_clean, path_starts_with_ci, raw_win32_trailing_dot_or_space_segment,
+};
 use serde::Deserialize;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
 
 #[derive(Deserialize)]
@@ -32,24 +35,144 @@ pub(crate) struct MetricLabel {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedDaemon {
-    pub program: PathBuf,
+    program: Executable,
     #[serde(default)]
-    pub workers: Vec<PathBuf>,
+    workers: Vec<Executable>,
 }
 
 impl ManagedDaemon {
-    fn paths(&mut self) -> impl Iterator<Item = &mut PathBuf> {
-        std::iter::once(&mut self.program).chain(&mut self.workers)
+    fn resolve(&mut self) -> bool {
+        self.program.resolve()
+            && self.workers.iter_mut().all(Executable::resolve)
+            && !self.workers.contains(&self.program)
     }
 
+    pub fn leader<'a>(&self, images: impl Iterator<Item = &'a Path>) -> Option<usize> {
+        let mut leader = None;
+        for (i, image) in images.enumerate() {
+            if self.program.matches(image) {
+                // Two different paths can now match the same daemon pattern.
+                if leader.replace(i).is_some() {
+                    return None;
+                }
+            } else if !self.workers.iter().any(|worker| worker.matches(image)) {
+                return None;
+            }
+        }
+        leader
+    }
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(try_from = "String")]
+enum Executable {
+    Exact(PathBuf),
+    Pattern {
+        root: PathBuf,
+        dirs: Vec<glob::Pattern>,
+        tail: PathBuf,
+    },
+}
+
+impl TryFrom<String> for Executable {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        let path = Path::new(&raw);
+        if !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || raw.contains('?')
+            || path
+                .file_name()
+                .is_none_or(|name| name.as_encoded_bytes().contains(&b'*'))
+        {
+            return Err("expected an absolute path with a literal executable name");
+        }
+        if !raw.contains('*') {
+            return Ok(Self::Exact(path.into()));
+        }
+
+        // Only vary directory names below a fixed local directory. Split off
+        // the literal tail because it can resolve through package-manager links.
+        let parts: Vec<_> = raw.split(['/', '\\']).collect();
+        let first = parts.iter().position(|p| p.contains('*')).unwrap();
+        let last = parts.iter().rposition(|p| p.contains('*')).unwrap();
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || first < 2
+            || raw[2..].contains(':')
+            || raw_win32_trailing_dot_or_space_segment(&raw).is_some()
+            || parts
+                .iter()
+                .any(|p| matches!(*p, "" | "." | "..") || p.matches('*').count() > 1)
+        {
+            return Err("expected one star per wildcard directory under a fixed local path");
+        }
+        let dirs = parts[first..=last]
+            .iter()
+            .map(|name| {
+                let pattern = glob::Pattern::escape(name).replace("[*]", "*");
+                glob::Pattern::new(&pattern).map_err(|_| "invalid directory pattern")
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self::Pattern {
+            root: parts[..first].join("/").into(),
+            dirs,
+            tail: parts[last + 1..].join("/").into(),
+        })
+    }
+}
+
+impl Executable {
     fn resolve(&mut self) -> bool {
-        self.paths().all(|path| {
-            let Ok(resolved) = crate::shell::fence::canonicalize_clean(path) else {
+        let (path, directory) = match self {
+            Self::Exact(path) => (path, false),
+            Self::Pattern { root, .. } => (root, true),
+        };
+        let Ok(resolved) = canonicalize_clean(path) else {
+            return false;
+        };
+        *path = resolved;
+        if directory {
+            path.is_dir()
+        } else {
+            path.is_file()
+        }
+    }
+
+    fn matches(&self, image: &Path) -> bool {
+        let (root, dirs, tail) = match self {
+            Self::Exact(path) => return path == image,
+            Self::Pattern { root, dirs, tail } => (root, dirs, tail),
+        };
+        if !image
+            .file_name()
+            .zip(tail.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            || !path_starts_with_ci(image, root)
+        {
+            return false;
+        }
+
+        // Check the observed directories only. No tree walk at startup or on
+        // each call. The full resolved executable must still be the job image.
+        let mut actual = image.iter().skip(root.iter().count());
+        let mut candidate = root.clone();
+        let options = glob::MatchOptions {
+            case_sensitive: false,
+            ..glob::MatchOptions::new()
+        };
+        for pattern in dirs {
+            let Some(name) = actual.next().and_then(|n| n.to_str()) else {
                 return false;
             };
-            *path = resolved;
-            path.is_file()
-        }) && !self.workers.contains(&self.program)
+            if !pattern.matches_with(name, options) {
+                return false;
+            }
+            candidate.push(name);
+        }
+        canonicalize_clean(&candidate.join(tail)).is_ok_and(|path| path == image)
     }
 }
 
@@ -73,15 +196,6 @@ impl Config {
                         && !s.contains(['/', '\\'])
                         && !s.chars().any(char::is_control)),
                 "invalid metric prefix"
-            );
-        }
-        for rule in &mut config.managed_daemons {
-            anyhow::ensure!(
-                rule.paths().all(|p| p.is_absolute()
-                    && p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                    && !p.to_string_lossy().contains(['*', '?'])),
-                "expected absolute executable paths"
             );
         }
         // Stable ordering makes the first of two equally specific rules win.
@@ -162,6 +276,110 @@ mod tests {
                 .unwrap()
                 .show_timings
         );
+    }
+
+    #[test]
+    fn wildcard_daemons_match_observed_directories_and_only_listed_workers() {
+        let dir = std::env::temp_dir().join(format!("fastsh-paths-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = canonicalize_clean(&dir).unwrap();
+        let mut cfg = Config::parse(
+            serde_json::json!({"managed_daemons":[{
+                "program": root.join("*/[tools]/win-*/server.exe"),
+                "workers": [root.join("v*/runtime.exe")]
+            }]})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let rule = &mut cfg.managed_daemons[0];
+        assert!(rule.resolve());
+        // Projects and runtime versions can appear after server startup.
+        let touch = |name: &str| {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, []).unwrap();
+            canonicalize_clean(&file).unwrap()
+        };
+        let a = touch("alpha/[tools]/win-arm64/server.exe");
+        let b = touch("beta/[tools]/win-x64/server.exe");
+        let worker = touch("v1.2/runtime.exe");
+        let newer = touch("V2/runtime.exe");
+        let leader = |paths: &[&Path]| rule.leader(paths.iter().copied());
+        assert_eq!(leader(&[&worker, &a]), Some(1));
+        assert_eq!(leader(&[&b, &newer]), Some(0));
+        assert_eq!(leader(&[&a, &b]), None);
+        assert_eq!(leader(&[&worker]), None);
+        assert_eq!(leader(&[&a, &touch("other/runtime.exe")]), None);
+        assert_eq!(leader(&[&a, &touch("v1.2/unlisted.exe")]), None);
+        for wrong in [
+            "alpha/extra/[tools]/win-x64/server.exe",
+            "alpha/t/win-arm64/server.exe",
+            "alpha/[tools]/other/server.exe",
+            "alpha/[tools]/win-arm64/server-copy.exe",
+        ] {
+            assert_eq!(leader(&[&touch(wrong)]), None, "{wrong}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wildcard_rechecks_package_links_inside_the_matched_directory() {
+        let dir = std::env::temp_dir().join(format!("fastsh-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = canonicalize_clean(&dir).unwrap();
+        std::fs::create_dir_all(root.join("projects/app")).unwrap();
+        let mut program =
+            Executable::try_from(format!("{}/projects/*/tool/server.exe", root.display())).unwrap();
+        assert!(program.resolve());
+        let mut previous = None;
+        for (target, allowed) in [
+            (r"projects\app\store\v1", true),
+            (r"projects\app\store\v2", true),
+            ("outside", false),
+        ] {
+            std::fs::create_dir_all(root.join(target)).unwrap();
+            let server = root.join(target).join("server.exe");
+            std::fs::write(&server, []).unwrap();
+            let link = r"projects\app\tool";
+            let made = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J", link, target])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            let image = canonicalize_clean(&server).unwrap();
+            assert_eq!(program.matches(&image), allowed);
+            if let Some(old) = previous.replace(image) {
+                assert!(!program.matches(&old));
+            }
+            std::fs::remove_dir(root.join(link)).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wildcard_paths_require_a_fixed_root_and_executable_name() {
+        for path in [
+            "*/server.exe",
+            "C:/*/server.exe",
+            "C:/tools/**/server.exe",
+            "C:/tools/*/../server.exe",
+            "C:/tools/*/.. /server.exe",
+            "C:/tools/v?/server.exe",
+            "C:/tools/*/serv*.exe",
+            "C:/tools/*/server.cmd",
+            "C:/tools/*/C:/server.exe",
+            "//host/share/*/server.exe",
+        ] {
+            let json = serde_json::json!({"managed_daemons":[{
+                "program":"C:/tools/server.exe","workers":[path]
+            }]});
+            assert!(
+                Config::parse(json.to_string().as_bytes()).is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

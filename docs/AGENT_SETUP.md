@@ -252,14 +252,18 @@ Some tools start a server for later commands. Closing it after the first command
 {
   "managed_daemons": [
     {
-      "program": "C:/Tools/example/server.exe",
-      "workers": ["C:/Tools/example/worker.exe", "C:/Windows/System32/conhost.exe"]
+      "program": "C:/Projects/*/tools/server.exe",
+      "workers": ["C:/Tools/runtime/v*/worker.exe", "C:/Windows/System32/conhost.exe"]
     }
   ]
 }
 ```
 
-Use absolute paths to trusted executables. Choose a dedicated server with its own idle timeout. Avoid listing a general shell or interpreter as the server. Windows sometimes starts a console host for a worker. Include its system path only if needed. Missing binaries disable that rule until the next restart.
+Use absolute paths to trusted executables. Choose a dedicated server with its own idle timeout. Avoid listing a general shell or interpreter as the server. Windows sometimes starts a console host for a worker. Include its system path only if needed.
+
+Both `program` and `workers` accept exact paths or a single `*` per directory name. Here `*` matches one project directory and `v*` matches directories such as `v1.2`. Keep at least one fixed directory under a local drive and spell out the executable name. Recursive `**`, `?`, and `..` are unsupported in patterns. Only use a wildcard if you trust every matching installation, including future ones.
+
+Fastsh resolves exact files and fixed parent directories at startup. If any are missing, the rule stays disabled until restart. It checks wildcard directories against running processes without scanning the drive. New projects and tool versions can match immediately. Package links in the remaining path can resolve to a versioned location inside the matching directory.
 
 The rule applies to successful external commands in `run` and `run_batch` after both output pipes close. Exactly one server must remain, with only listed worker images alongside it. The entire job stays under fastsh's control. It ends when the server exits or fastsh closes. Up to eight jobs can stay warm per MCP process. Failed launches, timeouts, unrecognized helpers, CLI invocations, sessions and servers with `--root` or `FASTSH_ROOT` retain their usual cleanup behavior.
 

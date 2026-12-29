@@ -4148,14 +4148,10 @@ fn retain_managed_daemon(
     let Some(mut members) = daemon_job_members(job) else {
         return false;
     };
-    let Some(index) = rules.iter().find_map(|rule| {
-        let pos = members.iter().position(|(_, image)| *image == rule.program)?;
-        members
-            .iter()
-            .enumerate()
-            .all(|(i, (_, image))| i == pos || rule.workers.contains(image))
-            .then_some(pos)
-    }) else {
+    let Some(index) = rules
+        .iter()
+        .find_map(|rule| rule.leader(members.iter().map(|(_, image)| image.as_path())))
+    else {
         return false;
     };
     if abort.load(Ordering::Acquire) || deadline.is_some_and(|dl| Instant::now() >= dl) {

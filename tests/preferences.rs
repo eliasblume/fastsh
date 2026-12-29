@@ -201,9 +201,7 @@ fn managed_daemon_lifetime() {
     let path = exe.to_string_lossy().replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-    let preferences =
-        json!({"managed_daemons":[{"program":path,"workers":[system.join("conhost.exe")]}]});
-    let (process, _) = with_mcp("daemon", preferences, |call| {
+    let exercise = |call: &mut dyn FnMut(u32, &str, Value) -> String| {
         let launch = |mode: &str| {
             format!(r#"{role}={mode} "{path}" --exact managed_daemon_lifetime --nocapture"#)
         };
@@ -234,9 +232,22 @@ fn managed_daemon_lifetime() {
             WAIT_TIMEOUT
         );
         process
-    });
-    assert_eq!(
-        unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) },
-        WAIT_OBJECT_0
-    );
+    };
+    let binary = std::path::Path::new(path);
+    let pattern = binary
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("*")
+        .join(binary.file_name().unwrap());
+    for (name, program) in [("daemon", binary), ("wildcard", pattern.as_path())] {
+        let preferences =
+            json!({"managed_daemons":[{"program":program,"workers":[system.join("conhost.exe")]}]});
+        let (process, _) = with_mcp(name, preferences, exercise);
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) },
+            WAIT_OBJECT_0
+        );
+    }
 }
