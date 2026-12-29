@@ -2487,7 +2487,11 @@ mod cmd_lookup {
                         && !k.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath")
                 })
                 .collect();
-            env.insert("PATH".into(), bin.into_os_string());
+            // The nested "cmd /c" cases must also find the command interpreter.
+            // Keep the fixture first and exclude all user-installed tools.
+            let system_dir = Path::new(CMD).parent().unwrap();
+            let path = std::env::join_paths([bin.as_path(), system_dir]).unwrap();
+            env.insert("PATH".into(), path);
             Fixture { base, cwd, env }
         }
 
