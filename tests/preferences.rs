@@ -195,13 +195,17 @@ fn managed_daemon_lifetime() {
             drop(child);
         }
         std::io::stdout().flush().unwrap();
-        std::process::exit(if mode == "fail" { 7 } else { 0 });
+        std::process::exit(match mode.as_str() {
+            "fail" => 7,
+            "retry" => 1,
+            _ => 0,
+        });
     }
 
     let path = exe.to_string_lossy().replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-    let exercise = |call: &mut dyn FnMut(u32, &str, Value) -> String| {
+    let exercise = |call: &mut dyn FnMut(u32, &str, Value) -> String, opt_in: bool| {
         let launch = |mode: &str| {
             format!(r#"{role}={mode} "{path}" --exact managed_daemon_lifetime --nocapture"#)
         };
@@ -212,7 +216,14 @@ fn managed_daemon_lifetime() {
                 "{reply}"
             );
         }
-        let reply = call(4, "run", json!({"cmd":launch("one")}));
+        let retry = call(4, "run", json!({"cmd":launch("retry")}));
+        assert!(retry.contains("exit 1"), "{retry}");
+        let reply = if opt_in {
+            retry
+        } else {
+            assert!(retry.contains("background helper"), "{retry}");
+            call(5, "run", json!({"cmd":launch("one")}))
+        };
         assert!(!reply.contains("closed "), "{reply}");
         let pid: u32 = reply
             .split_once("fixture-pid=")
@@ -226,7 +237,7 @@ fn managed_daemon_lifetime() {
         let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         assert!(!raw.is_null());
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
-        call(5, "run", json!({"cmd":"echo still-alive"}));
+        call(6, "run", json!({"cmd":"echo still-alive"}));
         assert_eq!(
             unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
             WAIT_TIMEOUT
@@ -241,10 +252,18 @@ fn managed_daemon_lifetime() {
         .unwrap()
         .join("*")
         .join(binary.file_name().unwrap());
-    for (name, program) in [("daemon", binary), ("wildcard", pattern.as_path())] {
-        let preferences =
-            json!({"managed_daemons":[{"program":program,"workers":[system.join("conhost.exe")]}]});
-        let (process, _) = with_mcp(name, preferences, exercise);
+    for (name, program, opt_in) in [
+        ("daemon", binary, false),
+        ("wildcard", pattern.as_path(), false),
+        ("retry", pattern.as_path(), true),
+    ] {
+        let mut rule = json!({"program":program,"workers":[system.join("conhost.exe")]});
+        if opt_in {
+            rule["keep_on_exit_codes"] = json!([1]);
+        }
+        let (process, _) = with_mcp(name, json!({"managed_daemons":[rule]}), |call| {
+            exercise(call, opt_in)
+        });
         assert_eq!(
             unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) },
             WAIT_OBJECT_0

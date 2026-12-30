@@ -38,9 +38,17 @@ pub(crate) struct ManagedDaemon {
     program: Executable,
     #[serde(default)]
     workers: Vec<Executable>,
+    #[serde(default)]
+    keep_on_exit_codes: Vec<u8>,
 }
 
 impl ManagedDaemon {
+    // Explicit, per-server exceptions for normal command results (for example
+    // failed tests). Never truncate Windows exception codes to their low byte.
+    pub fn allows_exit(&self, code: i32) -> bool {
+        code == 0 || u8::try_from(code).is_ok_and(|c| self.keep_on_exit_codes.contains(&c))
+    }
+
     fn resolve(&mut self) -> bool {
         self.program.resolve()
             && self.workers.iter_mut().all(Executable::resolve)
@@ -383,6 +391,26 @@ mod tests {
     }
 
     #[test]
+    fn daemon_exit_codes_are_opt_in_and_exact() {
+        let cfg = Config::parse(
+            br#"{"managed_daemons":[
+            {"program":"C:/tools/one.exe"},
+            {"program":"C:/tools/two.exe","keep_on_exit_codes":[1,7]}
+        ]}"#,
+        )
+        .unwrap();
+        let rules = &cfg.managed_daemons;
+        assert!(rules[0].allows_exit(0));
+        assert!(!rules[0].allows_exit(1));
+        for code in [0, 1, 7] {
+            assert!(rules[1].allows_exit(code));
+        }
+        for code in [2, 257, -1, i32::MIN + 1] {
+            assert!(!rules[1].allows_exit(code));
+        }
+    }
+
+    #[test]
     fn rejects_invalid_rules_and_unknown_options() {
         for value in [
             r#"{"show_timing":false}"#,
@@ -391,6 +419,8 @@ mod tests {
             r#"{"metric_labels":[{"prefix":["a/b"],"label":"check"}]}"#,
             r#"{"metric_labels":[{"prefix":[""],"label":"check"}]}"#,
             r#"{"managed_daemons":[{"program":"server.exe"}]}"#,
+            r#"{"managed_daemons":[{"program":"C:/tools/server.exe","keep_on_exit_codes":[256]}]}"#,
+            r#"{"managed_daemons":[{"program":"C:/tools/server.exe","keep_on_exit_codes":[-1]}]}"#,
             r#"{"managed_daemons":[{"program":"C:/tools/*.exe"}]}"#,
             r#"{"managed_daemons":[{"program":"C:/tools/server.exe","workers":["worker.exe"]}]}"#,
         ] {

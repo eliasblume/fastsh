@@ -3871,8 +3871,9 @@ impl ManagedChild {
                         || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
                     if should_reap {
                         if pipes_done
-                            && primary_exit_code == Some(0)
-                            && retain_managed_daemon(&self.job, abort_flag, deadline)
+                            && primary_exit_code.is_some_and(|code| {
+                                retain_managed_daemon(&self.job, code, abort_flag, deadline)
+                            })
                         {
                             break;
                         }
@@ -3972,9 +3973,8 @@ impl ManagedChild {
                             if msg_pid == self.pid {
                                 if !primary_exited {
                                     primary_exited = true;
-                                    let code = read_primary_exit_code(&self.process);
-                                    primary_exit_code = Some(code);
-                                    hooks.notify_primary_exit(code);
+                                    primary_exit_code = read_primary_exit_code(&self.process);
+                                    hooks.notify_primary_exit(primary_exit_code.unwrap_or(1));
                                 }
                             } else {
                                 helper_pids.remove(&msg_pid);
@@ -3987,9 +3987,8 @@ impl ManagedChild {
                             zero_fallback_deadline = None;
                             if !primary_exited {
                                 primary_exited = true;
-                                let code = read_primary_exit_code(&self.process);
-                                primary_exit_code = Some(code);
-                                hooks.notify_primary_exit(code);
+                                primary_exit_code = read_primary_exit_code(&self.process);
+                                hooks.notify_primary_exit(primary_exit_code.unwrap_or(1));
                             }
                         }
                         _ => {}
@@ -4078,7 +4077,9 @@ impl ManagedChild {
         let exit_code = if timed_out {
             124
         } else {
-            primary_exit_code.unwrap_or_else(|| read_primary_exit_code(&self.process))
+            primary_exit_code
+                .or_else(|| read_primary_exit_code(&self.process))
+                .unwrap_or(1)
         };
 
         ChildOutcome {
@@ -4135,22 +4136,26 @@ fn open_job_member(pid: u32, job: &OwnedHandle) -> Option<OwnedHandle> {
 /// KILL_ON_JOB_CLOSE, including if the MCP host exits without a clean shutdown.
 fn retain_managed_daemon(
     job: &Arc<OwnedHandle>,
+    exit_code: i32,
     abort: &AtomicBool,
     deadline: Option<Instant>,
 ) -> bool {
     const LIMIT: usize = 8;
     static LIVE: AtomicUsize = AtomicUsize::new(0);
-    let rules = &crate::config::get().managed_daemons;
-    if rules.is_empty() || LIVE.load(Ordering::Relaxed) >= LIMIT {
+    let mut rules = crate::config::get()
+        .managed_daemons
+        .iter()
+        .filter(|rule| rule.allows_exit(exit_code))
+        .peekable();
+    if rules.peek().is_none() || LIVE.load(Ordering::Relaxed) >= LIMIT {
         return false;
     }
 
     let Some(mut members) = daemon_job_members(job) else {
         return false;
     };
-    let Some(index) = rules
-        .iter()
-        .find_map(|rule| rule.leader(members.iter().map(|(_, image)| image.as_path())))
+    let Some(index) =
+        rules.find_map(|rule| rule.leader(members.iter().map(|(_, image)| image.as_path())))
     else {
         return false;
     };
@@ -4316,16 +4321,17 @@ fn handle_pipe_packet(
     }
 }
 
-fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
+// An unreadable exit status is reported as failure, but must never authorize
+// retaining a daemon just because its rule includes exit code 1.
+fn read_primary_exit_code(process: &OwnedHandle) -> Option<i32> {
     if !process.is_valid() {
-        return 1;
+        return None;
     }
     unsafe {
         // Ensure kernel process object teardown has finalized exit code (avoids STILL_ACTIVE race).
         WaitForSingleObject(process.raw(), 50);
         let mut raw_code: u32 = 1;
-        GetExitCodeProcess(process.raw(), &mut raw_code);
-        raw_code as i32
+        (GetExitCodeProcess(process.raw(), &mut raw_code) != 0).then_some(raw_code as i32)
     }
 }
 
